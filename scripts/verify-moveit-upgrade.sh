@@ -8,7 +8,7 @@ source /opt/ros/jazzy/setup.bash
 set -u
 export PYTHONDONTWRITEBYTECODE=1
 colcon build --packages-up-to hex_arm_moveit_config --executor sequential \
-  --cmake-args -DBUILD_TESTING=ON -DHEX_ARM_BUILD_COMMISSIONING=OFF
+  --cmake-args -DBUILD_TESTING=ON
 set +u
 source install/setup.bash
 set -u

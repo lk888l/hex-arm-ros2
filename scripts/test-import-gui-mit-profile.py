@@ -37,6 +37,7 @@ class ImportGuiMitProfileTest(unittest.TestCase):
 
     def test_preserves_hardware_identity_limits_and_input(self):
         source = source_profile()
+        source["bus"]["shared_mit_qualified"] = True
         original = copy.deepcopy(source)
         converted = IMPORTER.import_profile(source)
         self.assertEqual(source, original)
@@ -44,7 +45,9 @@ class ImportGuiMitProfileTest(unittest.TestCase):
         self.assertFalse(converted["calibrated"])
         bus = dict(converted["bus"])
         self.assertEqual(bus.pop("protocol"), "meow")
-        self.assertEqual(bus, {key: value for key, value in source["bus"].items() if key != "protocol"})
+        self.assertIs(bus.pop("shared_mit_qualified"), False)
+        self.assertEqual(bus, {key: value for key, value in source["bus"].items()
+                               if key not in ("protocol", "shared_mit_qualified")})
         self.assertEqual(converted["controller"]["loop_hz"], 500)
         for index, joint in enumerate(converted["joints"]):
             self.assertEqual(joint["identity"], source["joints"][index]["identity"])

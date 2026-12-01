@@ -15,10 +15,10 @@ import time
 import unittest
 
 import zenoh
+from ament_index_python.packages import get_package_prefix
 from hex_arm_tools.pb import robot_api_pb2 as pb
 
-ROOT = Path(__file__).resolve().parents[1]
-PROBE = ROOT / "install/hex_arm_hardware/lib/hex_arm_hardware/transport_probe"
+PROBE = Path(get_package_prefix("hex_arm_hardware")) / "lib/hex_arm_hardware/transport_probe"
 
 
 class FakeApi:
@@ -57,7 +57,8 @@ class FakeApi:
                 result = pb.RobotDescription(api_version=pb.ApiVersion(major=0))
             elif suffix == "arm/description":
                 result = pb.ArmDescription(dof=6, joint_names=[f"joint_{i}" for i in range(1, 7)],
-                                           supported_timeouts=[pb.TIMEOUT_BEHAVIOR_FAULT])
+                                           supported_timeouts=[pb.TIMEOUT_BEHAVIOR_FAULT],
+                                           supports_timed_references=self.failure != "old_driver")
             elif suffix == "rpc/acquire_session":
                 self.acquires += 1
                 self.owner = 7
@@ -107,6 +108,16 @@ class FakeApi:
 
 
 class ActivationContract(unittest.TestCase):
+    def test_old_driver_is_rejected_before_acquiring_hardware(self):
+        api = FakeApi("old_driver")
+        try:
+            result = subprocess.run([str(PROBE), api.endpoint, api.prefix, "1", "0", "baseline"],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual((api.acquires, api.enables, api.commands), (0, 0, 0))
+        finally:
+            api.close()
+
     def run_case(self, failure):
         api = FakeApi(failure)
         try:

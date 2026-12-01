@@ -263,7 +263,7 @@ hardware_interface::return_type HexArmSystem::read(const rclcpp::Time &, const r
   return hardware_interface::return_type::OK;
 }
 
-hardware_interface::return_type HexArmSystem::write(const rclcpp::Time &, const rclcpp::Duration &)
+hardware_interface::return_type HexArmSystem::write(const rclcpp::Time & sample_time, const rclcpp::Duration &)
 {
   if (!active_.load()) {return hardware_interface::return_type::OK;}
   if ((!direct_ || !direct_->allowed()) ||
@@ -278,6 +278,7 @@ hardware_interface::return_type HexArmSystem::write(const rclcpp::Time &, const 
   command.sequence = ++command_sequence_;
   command.generation = activation_generation_.load();
   command.created_ns = monotonic_ns();
+  command.sample_time_ns = sample_time.nanoseconds();
   command_mailbox_.store(command);
   trace_.emit("cxx_write", command.sequence, command.generation, command.created_ns);
   return hardware_interface::return_type::OK;

@@ -121,6 +121,9 @@ message JointTrajectory {
   repeated JointSetpoint points = 3;
   repeated int64 t_from_start_ns = 4;
   TimeoutBehavior on_timeout = 5;
+  // ros2_control sampling clock. Only differences within the session are used.
+  // Present for an externally timed stream whose path may not be retimed.
+  optional int64 sample_time_ns = 6;
 }
 message ArmDescription {
   uint32 dof = 1;
@@ -133,6 +136,7 @@ message ArmDescription {
   repeated float default_kd = 8;  // calibrated joint-side gain, N*m*s/rad
   repeated string motor_models = 9;
   repeated TimeoutBehavior supported_timeouts = 10;
+  bool supports_timed_references = 11;
   optional float total_power_max_w = 20;
   optional float thermal_derate_temp = 21;
 }

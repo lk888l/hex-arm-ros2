@@ -98,10 +98,12 @@ int main(int argc, char ** argv)
       if (!stop_write) {
         for (std::size_t i = 0; i < 6; ++i) {
           const bool moving = scenario == "trajectory" && i == 0;
-          (void)commands[i * 2].set_value(reference[i] + (moving ? .02 * std::sin(elapsed * .5) : 0));
-          (void)commands[i * 2 + 1].set_value(moving ? .01 * std::cos(elapsed * .5) : 0);
+          (void)commands[i * 2].set_value(reference[i] + (moving ? .02 * (1 - std::cos(elapsed * .5)) : 0));
+          (void)commands[i * 2 + 1].set_value(moving ? .01 * std::sin(elapsed * .5) : 0);
         }
-        const auto result = system->write(rclcpp::Time(0), rclcpp::Duration::from_seconds(.01));
+        const auto sample_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          now.time_since_epoch()).count();
+        const auto result = system->write(rclcpp::Time(sample_ns), rclcpp::Duration::from_seconds(.01));
         if (!fault_scenario && result == hardware_interface::return_type::ERROR) {
           throw std::runtime_error("unexpected hardware write error");
         }

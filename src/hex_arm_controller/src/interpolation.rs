@@ -1,4 +1,5 @@
 use crate::conversion::RosTarget;
+use std::collections::VecDeque;
 
 const NS_PER_SECOND: f64 = 1_000_000_000.0;
 const BOUND_ROUNDOFF: f64 = 1.0e-9;
@@ -174,6 +175,10 @@ impl Interpolator {
         (self.started_ns, self.duration_ns)
     }
 
+    pub(crate) fn goal(&self) -> &[RosTarget] {
+        &self.goal
+    }
+
     pub fn sample(&self, now_ns: u64) -> Vec<RosTarget> {
         let elapsed_ns = now_ns.saturating_sub(self.started_ns).min(self.duration_ns);
         let elapsed_sec = elapsed_ns as f64 / NS_PER_SECOND;
@@ -217,6 +222,129 @@ impl Interpolator {
         self.segments[index]
             .sample(elapsed_ns as f64 / NS_PER_SECOND)
             .2
+    }
+}
+
+/// Reconstruct the JTC's samples on their source timeline. Two sample periods
+/// of fixed latency absorb delivery jitter without changing segment duration.
+#[derive(Default)]
+pub(crate) struct TimedStream {
+    segments: VecDeque<TimedSegment>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SampleTiming {
+    pub stamp_ns: i64,
+    pub period_ns: u64,
+    pub sequence: u64,
+    pub generation: u64,
+    pub automatic_gravity: bool,
+}
+
+pub(crate) struct TimedSegment {
+    pub path: Interpolator,
+    pub timing: SampleTiming,
+}
+
+impl TimedStream {
+    pub(crate) fn push(
+        &mut self,
+        initial: Vec<RosTarget>,
+        goal: &[RosTarget],
+        timing: SampleTiming,
+        now: u64,
+        velocity: &[f32],
+        acceleration: &[f32],
+    ) -> anyhow::Result<()> {
+        let SampleTiming {
+            stamp_ns: stamp,
+            period_ns: period,
+            sequence,
+            ..
+        } = timing;
+        anyhow::ensure!(
+            stamp >= 0 && period > 0,
+            "invalid timed trajectory clock or period"
+        );
+        // Keep the active segment and all successors. A previous session or
+        // controller activation discards this object and its pending samples.
+        while self
+            .segments
+            .get(1)
+            .is_some_and(|s| s.path.started_ns <= now)
+        {
+            self.segments.pop_front();
+        }
+        let (start, local_start, duration) = if let Some(previous) = self.segments.back() {
+            let prev = previous.timing.stamp_ns;
+            let seq = previous.timing.sequence;
+            let duration =
+                stamp.checked_sub(prev).filter(|d| *d > 0).ok_or_else(|| {
+                    anyhow::anyhow!("timed trajectory sampling clock did not advance")
+                })? as u64;
+            anyhow::ensure!(
+                sequence == seq.wrapping_add(1),
+                "missing timed trajectory sample between sequences {seq} and {sequence}"
+            );
+            (
+                previous.path.goal.clone(),
+                previous.path.started_ns + previous.path.duration_ns,
+                duration,
+            )
+        } else {
+            (initial, now.saturating_add(period), period)
+        };
+        anyhow::ensure!(
+            local_start >= now,
+            "timed trajectory sample arrived after its playback deadline"
+        );
+        anyhow::ensure!(
+            self.segments.len() < 8,
+            "timed trajectory input outran its sampling clock"
+        );
+        let duration_end = local_start
+            .checked_add(duration)
+            .ok_or_else(|| anyhow::anyhow!("timed trajectory clock overflow"))?;
+        anyhow::ensure!(
+            duration_end.saturating_sub(now) <= period.saturating_mul(8),
+            "timed trajectory clock discontinuity"
+        );
+        let mut segment = Interpolator::hold(start, local_start);
+        for (i, (from, to)) in segment.goal.iter().zip(goal).enumerate() {
+            anyhow::ensure!(
+                segment_respects_limits(*from, *to, duration, velocity[i], acceleration[i]),
+                "joint {} cannot follow timed segment in {:.3} ms within velocity/acceleration limits",
+                i + 1, duration as f64 / 1e6);
+        }
+        segment.retarget_with_limits(
+            goal.to_vec(),
+            local_start,
+            duration,
+            velocity,
+            acceleration,
+        )?;
+        self.segments.push_back(TimedSegment {
+            path: segment,
+            timing,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn active(&self, now: u64) -> anyhow::Result<Option<&TimedSegment>> {
+        let segment = self
+            .segments
+            .iter()
+            .rev()
+            .find(|s| s.path.started_ns <= now)
+            .or_else(|| self.segments.front());
+        if let Some(s) = segment {
+            anyhow::ensure!(
+                now <= s.path.started_ns + s.path.duration_ns
+                    || s.path.goal.iter().all(|t| t.velocity_rad_s == 0.0),
+                "timed trajectory stream ran out of moving references"
+            );
+        }
+        Ok(segment)
     }
 }
 
@@ -486,6 +614,88 @@ mod tests {
             .retarget_with_limits(vec![target(0.01, 0.0)], 0, 2_000_000_000, &[0.1], &[0.1])
             .unwrap();
         assert_eq!(interpolator.duration_ns, 2_000_000_000);
+    }
+
+    fn clock_sample(stamp_ns: i64, sequence: u64) -> SampleTiming {
+        SampleTiming {
+            stamp_ns,
+            sequence,
+            generation: sequence,
+            period_ns: 10_000_000,
+            automatic_gravity: true,
+        }
+    }
+
+    #[test]
+    fn external_samples_follow_the_sender_clock_despite_delivery_jitter() {
+        let mut stream = TimedStream::default();
+        let start = vec![target(0., 0.)];
+        let period = 10_000_000;
+        for (i, arrival) in [0, 11_000_000, 19_000_000, 32_000_000]
+            .into_iter()
+            .enumerate()
+        {
+            let t = i as f32 * 0.01;
+            // Constant 0.2 rad/s² acceleration on the source sampling clock.
+            stream
+                .push(
+                    start.clone(),
+                    &[target(0.1 * t * t, 0.2 * t)],
+                    clock_sample((i as i64) * period as i64, 1 + i as u64),
+                    arrival,
+                    &[1.0],
+                    &[0.21],
+                )
+                .unwrap();
+        }
+        let sample = stream
+            .active(35_000_000)
+            .unwrap()
+            .unwrap()
+            .path
+            .sample(35_000_000);
+        assert!((sample[0].position_rad - 0.1 * 0.015 * 0.015).abs() < 1e-8);
+        assert!((sample[0].velocity_rad_s - 0.2 * 0.015).abs() < 1e-7);
+        assert!(stream.active(51_000_000).is_err());
+    }
+
+    #[test]
+    fn external_stream_rejects_impossible_time_and_missing_samples() {
+        let mut stream = TimedStream::default();
+        let start = vec![target(0., 0.)];
+        let period = 10_000_000;
+        stream
+            .push(start.clone(), &start, clock_sample(0, 1), 0, &[1.0], &[1.0])
+            .unwrap();
+        let impossible = stream
+            .push(
+                start.clone(),
+                &[target(0.5, 0.)],
+                clock_sample(10_000_000, 2),
+                period,
+                &[1.0],
+                &[1.0],
+            )
+            .unwrap_err();
+        assert!(impossible
+            .to_string()
+            .contains("within velocity/acceleration limits"));
+        assert!(stream
+            .push(
+                start.clone(),
+                &start,
+                clock_sample(20_000_000, 3),
+                period,
+                &[1.0],
+                &[1.0]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("missing timed trajectory sample"));
+        assert_eq!(
+            stream.active(period).unwrap().unwrap().path.sample(period),
+            start
+        );
     }
 
     #[test]

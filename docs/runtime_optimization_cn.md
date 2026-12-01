@@ -96,7 +96,7 @@ MoveIt 2.12.4 的直接 ExecuteTrajectory action 取消路径存在上游限制�
 
 ## 验证与保留边界
 
-`scripts/test.sh unit` / `legacy` 包含新增发布、分析器及 supervisor 检查，另有真实进程 mock 回归。
+`scripts/test.sh unit` 包含新增发布、分析器及 supervisor 检查，另有真实进程 mock 回归。
 真机验收报告应绑定本次配置；旧速度或扭矩预算的验收记录不能替代新配置复测。
 
 本轮故障注入明确保留了两个后续安全策略问题：

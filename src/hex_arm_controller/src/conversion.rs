@@ -67,6 +67,7 @@ mod tests {
             direction,
             zero_offset_rad: 0.25,
             torque_scale: 0.8,
+            measured_raw_nm_per_nm_if_factory_missing: None,
             gravity_compensation_scale: 1.0,
             gravity_compensation_limit_nm: None,
             motion_feedforward: None,

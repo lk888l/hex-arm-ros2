@@ -20,6 +20,13 @@ import yaml
 IDENTITY_KEYS = ("vendor_id", "product_code", "revision", "serial_number")
 
 
+def select_sdo_replies(bus, nodes):
+    bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FD_FRAMES, 1)
+    mask = socket.CAN_SFF_MASK | socket.CAN_EFF_FLAG | socket.CAN_RTR_FLAG
+    bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
+                   b''.join(struct.pack('=II', 0x580 + node, mask) for node in nodes))
+
+
 def upload(bus, node, index, subindex=0, timeout=0.5):
     if not 1 <= node <= 127 or not 0 < timeout <= 5:
         raise ValueError("invalid SDO node or timeout")
@@ -127,10 +134,7 @@ def main(argv=None):
               'nodes': [], 'errors': [], 'passed': False}
     try:
         with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
-            bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FD_FRAMES, 1)
-            mask = socket.CAN_SFF_MASK | socket.CAN_EFF_FLAG | socket.CAN_RTR_FLAG
-            bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                           b''.join(struct.pack('=II', 0x580 + j['node_id'], mask) for j in profile['joints']))
+            select_sdo_replies(bus, (j['node_id'] for j in profile['joints']))
             bus.bind((args.interface,))
             for joint in profile['joints']:
                 node = joint['node_id']

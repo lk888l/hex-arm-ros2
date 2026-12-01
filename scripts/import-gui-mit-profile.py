@@ -56,7 +56,7 @@ def import_profile(source, park_positions_rev=PARK_POSITIONS_REV):
 
     result = copy.deepcopy(source)
     result.update(validated=False, calibrated=False)
-    result["bus"]["protocol"] = "meow"
+    result["bus"].update(protocol="meow", shared_mit_qualified=False)
     result["controller"].update(loop_hz=500, gravity_startup_slew_rate_nm_s=5.0)
     for index, joint in enumerate(result["joints"]):
         joint.update(

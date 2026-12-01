@@ -22,6 +22,24 @@ def test_measured_startup_retains_nearby_placement_and_nonzero_j6():
     assert q != client.FOLDED and q != client.READY
 
 
+def test_gui_hold_accepts_a_stationary_unfolded_arm_using_sdk_tolerances():
+    p = profile()
+    p["gui_gr80"] = {}
+    q = [.4, -.7, .8, -.3, .2, -.1]
+    assert client.validate_measured_startup(p, q, [0.] * 6) == q
+    p["joints"][2]["limits"]["measured_position_margin_rad"] = .01
+    q[2] = 1.5729
+    assert client.validate_measured_startup(p, q, [0.] * 6)[2] == 1.57
+    q[2] = 1.5731
+    with pytest.raises(RuntimeError, match="SDK feedback tolerance"):
+        client.validate_measured_startup(p, q, [0.] * 6)
+    with pytest.raises(RuntimeError, match="stationary"):
+        client.validate_measured_startup(p, [0.] * 6, [.0201] * 6)
+    with pytest.raises(RuntimeError, match="0.005 rad"):
+        client.measured_hold_metrics([0.] * 6, [dict(q=[.0051] * 6, dq=[0.] * 6)],
+                                     position_tolerance=client.SDK_HOLD_POSITION_RAD)
+
+
 @pytest.mark.parametrize("axis", range(5))
 def test_measured_startup_placement_window_preserves_qualified_tolerance(axis):
     config = profile()
@@ -58,7 +76,7 @@ def test_measured_startup_rejects_invalid_feedback_before_enable(fault):
         client.validate_measured_startup(profile(), q, dq)
 
 
-@pytest.mark.parametrize("protocol,hold_flag", [("meow", False), ("meow", True), ("cia402", True)])
+@pytest.mark.parametrize("protocol,hold_flag", [("meow", False), ("meow", True)])
 def test_automatic_startup_verifies_hold_then_runs_protocol_sequence(tmp_path, monkeypatch, protocol, hold_flag):
     import hashlib
     import json
@@ -499,44 +517,6 @@ def test_ordered_startup_without_j6_preparation_holds_untouched_axes():
     assert steps[2][1] == client.READY
 
 
-def cia402_fixture():
-    config = profile()
-    config['bus']['protocol'] = 'cia402'
-    recipe = dict(schema_version=1, profile_sha256='bound-profile',
-                  entry_position_rad=client.FOLDED.copy(), steps=[
-                      dict(joint='joint_3', delta_rad=-.06, duration_sec=20),
-                      dict(joint='joint_4', delta_rad=-.06, duration_sec=20),
-                      dict(joint='joint_2', delta_rad=.06, duration_sec=20)])
-    return config, recipe
-
-
-def test_cia402_sequence_preserves_other_axes_and_checks_arm_binding():
-    config, recipe = cia402_fixture()
-    q = client.FOLDED.copy(); q[0] = -.006; q[4] = -.007
-    steps = client.cia402_steps(recipe, config, q, 'bound-profile')
-    assert [s[0] for s in steps] == ['cia402_joint_3', 'cia402_joint_4', 'cia402_joint_2']
-    assert steps[-1][1] == [q[0], q[1]+.06, q[2]-.06, q[3]-.06, q[4], q[5]]
-    assert steps[0][1][1] == q[1] and steps[0][1][3] == q[3]
-    with pytest.raises(RuntimeError, match='exact qualified'):
-        client.cia402_steps(recipe, config, q, 'another-arm')
-
-
-@pytest.mark.parametrize('fault', ['posture', 'nan', 'order', 'direction', 'travel', 'duration', 'limit', 'rate'])
-def test_cia402_sequence_rejects_unqualified_paths_before_enable(fault):
-    config, recipe = cia402_fixture()
-    q = client.FOLDED.copy()
-    if fault == 'posture': q[2] -= .02
-    if fault == 'nan': q[5] = math.nan
-    if fault == 'order': recipe['steps'].reverse()
-    if fault == 'direction': recipe['steps'][0]['delta_rad'] = .06
-    if fault == 'travel': recipe['steps'][0]['delta_rad'] = -.061
-    if fault == 'duration': recipe['steps'][0]['duration_sec'] = 19
-    if fault == 'limit': config['joints'][2]['limits']['position_lower_rad'] = 1.55
-    if fault == 'rate': config['joints'][2]['limits']['velocity_rad_s'] = .001
-    with pytest.raises(RuntimeError):
-        client.cia402_steps(recipe, config, q, 'bound-profile')
-
-
 def test_folded_exit_permission_does_not_accept_new_or_contactless_invalid_states():
     from types import SimpleNamespace as NS
     def contact(a,b): return NS(contact_body_1=a, contact_body_2=b)
@@ -549,19 +529,6 @@ def test_folded_exit_permission_does_not_accept_new_or_contactless_invalid_state
         response.contacts = contacts
         with pytest.raises(RuntimeError, match='strict MoveIt'):
             client.Probe.is_valid(fake, client.FOLDED, client.FOLDED_CONTACTS)
-
-
-def test_sequence_collision_check_only_allows_fold_contacts_during_first_exit():
-    from types import SimpleNamespace as NS
-    config, recipe = cia402_fixture()
-    steps = client.cia402_steps(recipe, config, client.FOLDED, 'bound-profile')
-    permissions = []
-    fake = NS(validity=NS(wait_for_service=lambda **_: True), check_point=lambda _: None,
-              sequence_path_checks=[], is_valid=lambda q,allowed: permissions.append(allowed) or True)
-    client.Probe.check_sequence_path(fake, client.FOLDED, steps)
-    assert len(permissions) == 123
-    assert all(p == client.FOLDED_CONTACTS for p in permissions[:40])
-    assert all(not p for p in permissions[40:])
 
 
 def test_explicit_meow_placement_alignment_preserves_fold_and_motion_rates():

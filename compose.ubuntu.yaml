@@ -18,6 +18,7 @@ services:
       RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
     volumes:
       - .:/workspaces/hex_arm_ros2
+      - ${HEX_ARM_SDK_PATH:-./src/hex-arm}:/workspaces/hex_arm_ros2/src/hex-arm:ro
       - /tmp/.X11-unix:/tmp/.X11-unix:ro
       - ${HEX_ARM_XAUTHORITY:?run ./scripts/docker-dev.sh instead of invoking this file directly}:/tmp/hex-arm-host.xauth:ro
     devices:

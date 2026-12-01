@@ -3,8 +3,8 @@
 [English](README.md) | **中文**
 
 六轴 Firefly Y6 的 ROS 2 Jazzy 驱动、MoveIt 2 规划和 Gazebo 仿真工作区。
-所有入口和通用配置模板默认使用新版 **Meow 固件 / SocketCAN**；当前真机使用 can2，无夹爪及附加载荷。
-软件零点校准仅处理 **J2～J5**，保留 J1/J6 的方向与零偏。旧版 CiA402 需要显式选择协议并启用构建选项。
+当前真机通过 **Meow 固件 / SocketCAN** 在 can2 上连接 Firefly Y6 和 GR80。
+软件零点校准仅处理 **J2～J5**，保留 J1/J6 的方向与零偏。
 
 | 要做什么 | 入口 | 命令执行位置 |
 |---|---|---|
@@ -35,6 +35,15 @@ GUI 和 Gazebo 依赖可按需选择：`hex_arm_visualization` 提供 RViz 与�
 | 容器 | `/workspaces/hex_arm_ros2` | `root@hex-arm-dev`，容器名 `ros2-jazzy-arm` |
 
 宿主机仓库路径不同时替换下方 `cd` 路径；容器挂载路径仍为 `/workspaces/hex_arm_ros2`。
+全新克隆后先安装 vcstool，在宿主机仓库根目录执行 `vcs import . < hex_arm.repos`，将独立 Rust 驱动检出到控制器同级目录 `src/hex-arm`。本地联调也可将此目录链接到已有检出。使用 Docker 时可用 `HEX_ARM_SDK_PATH` 指定该检出的绝对路径。
+
+驱动提交仅存在于本机时，在全新的 ROS 工作区使用以下命令。
+
+```bash
+git clone --no-hardlinks /home/kk/kk_data/rust_project/hex-arm src/hex-arm
+git -C src/hex-arm checkout --detach "$(python3 -c 'import yaml; print(yaml.safe_load(open("hex_arm.repos"))["repositories"]["src/hex-arm"]["version"])')"
+```
+
 首次使用或 Dockerfile 改动后，先在宿主机仓库目录执行 `./scripts/docker-dev.sh build`。
 随后启动容器并进入：
 
@@ -99,7 +108,45 @@ ros2 launch hex_arm_moveit_config moveit_mock.launch.py
 
 ## MoveIt 真机
 
-本节命令对应当前 can2 替换臂。使用本机配置
+### Firefly Y6 + GR80，使用 hachimeow-gui 安装参数
+
+在宿主机图形终端运行。先在 GUI 中释放总线。六个臂电机使用节点 1–6，空载 GR80 使用节点 15，按产品约定直接安装在 `link_6` 上。
+
+```bash
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh up
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch moveit gui-gr80 --inspect
+```
+
+`--inspect` 仅读取身份、失能状态、编码器和当前驱动限矩。首次可用下面的命令启动真机观察和规划。
+
+```bash
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch moveit gui-gr80
+```
+
+这个入口采用 GUI 的 Firefly v2 默认安装参数，方向为 `[-1,-1,1,1,1,1]`，六轴零偏为零。GUI 中修改的安装参数保存在会话里。若改过零偏、方向、力矩系数、增益或限矩，在释放 GUI 前从其开发者控制台取出本次设置，将返回的 JSON 作为宿主机环境变量 `HEX_ARM_GUI_SETTINGS` 传给上述命令和执行命令。
+
+```js
+const s = await window.__TAURI_INTERNALS__.invoke("raw_arm_session");
+JSON.stringify({installation: s.installation, gains: s.gains, limits: s.limits, gravity_scale: s.gravity_scale})
+```
+
+在实物上验收这套安装的零偏、方向、共享 MIT 量程和力矩预算后，用 `--inspect` 输出的 `installation_sha256` 标识该配置。驱动会核对身份、实际驱动限矩、力矩标定和独立 PD 预算。GUI 限矩留空时沿用设备的 `0x4572`，填写的限矩必须已在设备上生效。若 `joints_without_shared_mit_headroom` 列出关节，其驱动限矩已占满预算，当前配置仅支持观察和规划。
+
+```bash
+HEX_ARM_CAN_IFACE=can2 HEX_ARM_GUI_QUALIFIED_SHA256='已验收配置的64位哈希' \
+  ./scripts/docker-dev.sh real-launch moveit gui-gr80 enable_execution:=true
+```
+
+启动时六轴按实测位置预装重力保持，关节边界反馈容差为 0.003 rad。最终连续 3 秒满足位置误差 ≤ 0.005 rad、速度 ≤ 0.02 rad/s 后开放执行，无自动展开轨迹。GR80 保持被动，载荷取自产品 URDF，MoveIt 以夹爪 TCP 为末端，并使用覆盖整个开合行程的碰撞包络。本次生成的配置随启动日志保存。
+
+### 使用已有硬件配置的裸臂
+
+真机通过 `hex-arm` 的外部参考接口跟随 MoveIt 的定时轨迹。Meow 电机现在使用六轴共享压缩 MIT。
+下文的 can2 数据来自原逐轴 MIT 部署。切换前需要对本机配置的压缩量程、驱动总限矩和独立 PD 预算重新验收，
+并在该配置的 `bus` 下记录 `shared_mit_qualified`。新通信模式的实机验收由各安装现场完成。
+ROS 2 单独使用和 MoveIt 接入方式见[工程集成指南](docs/integration_cn.md#使用-hex-arm-执行轨迹)。
+
+下面的命令对应先前验收的 can2 裸臂。使用本机配置
 `config/hardware/firefly_y6.meow.can2.moveit_deployment.local.yaml`，
 其中保存电机身份、方向、零偏与运动范围。
 `*.local.yaml` 不提交 Git；新检出仓库或换臂后，先按实物建立配置并核对标定，
@@ -167,8 +214,7 @@ profile 和规划 YAML 参数使用**容器内绝对路径**。
 期间 MoveIt 执行动作接口尚未开放，RViz 等待验收通过后自动打开。
 看到 `MoveIt startup verified: execution available` 后，在 RViz 选择 `arm`，
 以当前状态为起点执行 **Plan** / **Plan & Execute**。无界面客户端也必须等待这条日志。
-`startup_ready:=false` 不能绕过协议启动验收。旧版 CiA402 默认保持实测位置，
-可显式提供与当前硬件配置绑定的 `startup_sequence`，执行已验收的短序列。
+`startup_ready:=false` 不能绕过协议启动验收。
 
 灰影规划预览默认按每个轨迹点 `0.05 s` 循环播放。在当前 RViz 窗口设置
 **Displays → MotionPlanning → Planned Path → State Display Time = 0.05 s**，
@@ -177,7 +223,7 @@ profile 和规划 YAML 参数使用**容器内绝对路径**。
 灰影显示规划预览，固定播放时序不与真机速度同步；
 查看实际反馈姿态请使用由 `/hex_arm/internal/state` 硬件反馈更新的 **Scene Robot**。
 
-当前正式配置：
+下表为旧版 can2 真机部署记录。
 
 | 项目 | 数值或行为 |
 |---|---|
@@ -188,8 +234,9 @@ profile 和规划 YAML 参数使用**容器内绝对路径**。
 | 重力补偿 | 六轴比例 1.0；J2 前馈限幅 ±5 N·m |
 | 扭矩预算 | 总上限与 PD 配置上限均为 1000‰；额外预留 0，`pd_allocation: remaining` |
 
-前馈和 PD **共用总 100% 额度**；每帧 PD 使用前馈占用后剩余的额度，
-独立的 N·m 限幅仍生效。旧 profile 未指定预算策略时仍使用 15% 预留和 `fixed`。
+共享 MIT 帧发送位置、速度、增益和前馈。新部署须在 `bus.shared_mit_drive_limit_permille`
+填写六轴各自审核的驱动器上限。控制器计入报文量化误差，逐轴核对前馈和独立 PD 预算，
+支持 `fixed` 和 `remaining` 两种策略。
 重力前馈连续按实测六轴姿态计算，涵盖 J2 的 0～1.57 rad 范围。
 
 注意以下限速与单位关系：
@@ -317,7 +364,7 @@ MoveIt
 ```
 
 MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、插值、坐标换算、
-重力补偿及底层保护。模块职责、CiA402 与历史工具构建见
+重力补偿及底层保护。历史模块职责见
 [运行架构与迁移](docs/architecture_refactor_cn.md)。
 
 控制链路只使用 C++ Zenoh 直连，旧 Python bridge 已移除。
@@ -332,6 +379,7 @@ MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、�
 |---|---|
 | `./scripts/test.sh unit` | 无硬件单元测试 |
 | `./scripts/test.sh protocol` | C++ 直连插件、Zenoh 与 Rust mock 故障场景 |
+| `./scripts/test.sh action-can` | 通过 ros2_control 和 Rust 驱动库执行 FollowJointTrajectory，在内存 CAN 上验证换向和取消 |
 | `./scripts/test.sh mock` | 轨迹 action 与控制器生命周期 |
 | `./scripts/test.sh gz` | 无界面 Gazebo 轨迹 |
 | `python3 src/hex_arm_moveit_config/test/test_moveit_mock.py` | 无界面 MoveIt 规划、碰撞检查和模拟执行 |
@@ -339,8 +387,9 @@ MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、�
 ### 可复现性
 
 `hex_arm.repos` 固定上游修订，检入的描述包保留原始网格和来源记录。
-仅更新或审计上游时运行 `vcs import . < hex_arm.repos`；日常构建使用检入源码。
+首次构建前运行 `vcs import . < hex_arm.repos`，控制器使用同级目录 `src/hex-arm` 中的驱动源码。
 保留 `install/` 及其在 `build/` 中的链接目标。
+如需对照历史描述、协议及电机源码，在独立目录导入[审计清单](docs/upstream-audit.repos)。
 
 <a id="troubleshooting"></a>
 
@@ -355,7 +404,7 @@ MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、�
 | 只有模型/滑块，没有 MotionPlanning | `view` 仅预览；规划使用 MoveIt mock 或上方真机入口 |
 | 真机启动时 RViz 尚未打开 | 等待启动和 3 秒静止验收；失败时查看本次 `startup-ready.json` 的 `passed/error` |
 | `another supervised real launch already owns can2` | 在原启动终端完成正常停止 |
-| `Meow torque ceiling lacks PD/gravity headroom` | 核对是否用了旧 profile 或旧驱动；当前部署需 `remaining` 预算和已重新构建的 controller |
+| `independent PD cap cannot be guaranteed` | 按关节复核共享 MIT 驱动器上限、标定后的前馈和独立 PD 预算 |
 | 停机尾部出现 `context is invalid` 或 `process has died` | 查看完整日志、启动报告及 `driver-shutdown.json` 的 `disabled_confirmed`，不能仅凭尾部 ROS 错误判断 |
 | J2 滑块与电机 Rev 正负相反 | 本臂方向为 −1，`q = −2π × motor_rev + zero_offset_rad`；滑块显示 ROS 角度 |
 | J3 与旧记录相差约 1.57 rad | 模型 v2 使用 `q_v2 = q_v1 − 1.57`；profile 须为 schema v3、`joint_coordinate_version: 2` |
@@ -370,8 +419,8 @@ MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、�
 
 | 文档 | 用途 |
 |---|---|
-| [替换臂 Meow 部署](docs/meow_replacement_deployment_cn.md) | 当前真机配置、动态限位、预算与受控停止 |
-| [Meow MIT 与 CAN 绑定](docs/meow_mit_deployment_cn.md) | 协议单位、接口迁移与 profile |
+| [替换臂 Meow 部署](docs/meow_replacement_deployment_cn.md) | 逐轴 MIT 帧下的历史 can2 配置与实机试验 |
+| [Meow MIT 与 CAN 绑定](docs/meow_mit_deployment_cn.md) | 历史非压缩 MIT 协议、单位与 profile |
 | [手扶拖动操作说明](docs/hand_guiding_cn.md) | 重力补偿、阻尼、反馈保护与停止 |
 | [软件零点校准](docs/zero_calibration_cn.md) | 换臂或重新标定 |
 | [MoveIt 仿真](docs/moveit_simulation_cn.md) | 规划窗口、碰撞模型与限位配置 |
@@ -381,7 +430,6 @@ MoveIt 检查碰撞，轨迹控制器检查跟踪误差，Rust 负责总线、�
 | [运行架构、测量与发布验证](docs/runtime_optimization_cn.md) | 状态竞争修复、通信采集及 MoveIt 升级契约 |
 | [C++ Zenoh 直连后端](docs/zenoh_direct_transport_cn.md) | 后端切换、实时快照、命令新鲜度与完整插件基准 |
 | [当前实机状态与后续优化](docs/commissioning_cn.md) | 历史调试过程与后续计划 |
-| [旧版 CiA402 部署](docs/cia402_deployment_cn.md) | 升级前固件的部署与验收 |
 | [验收记录索引](docs/commissioning_evidence/README.md) | 各轮试验结果与原始证据 |
 
-历史 CiA402 记录属于 Meow 升级前的结果；当前机械臂以本臂 Meow 配置与验收记录为准。
+共享 MIT 部署应按本次 SDK 提交、固件和标定配置记录实机验收结果。

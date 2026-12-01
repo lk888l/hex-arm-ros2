@@ -3,8 +3,7 @@
 
 Run only with a supervised real launch and its exact reduced hardware profile.
 Meow aligns J6 when needed, then follows the verified J2, J4, J3 sequence.
-CiA402 holds its measured pose and can run an explicitly commissioned recipe.
-Both verify the measured hold before trajectories. Calibration never changes.
+The startup client verifies the measured hold before trajectories. Calibration never changes.
 """
 import argparse
 from datetime import datetime, timezone
@@ -47,6 +46,9 @@ READY = ready_position(STARTUP_RECIPE)
 # Small free-joint placement differences do not redefine encoder calibration.
 FOLDED_TOLERANCE = STARTUP_RECIPE["ros_folded_tolerance_rad"]
 HOLD_POSITION_TOLERANCE_RAD = 0.015
+# hex_arm::hardware::GoalTolerance::default() and feedback_model_positions().
+SDK_HOLD_POSITION_RAD = 0.005
+SDK_FEEDBACK_MARGIN_RAD = 0.003
 HOLD_VELOCITY_PEAK_RAD_S = 0.02
 READY_HOLD_SECONDS = 3.0
 POSITION_EPSILON_RAD = 1e-6
@@ -117,7 +119,7 @@ def measured_hold_duration(profile):
     return duration
 
 
-def measured_hold_metrics(reference, samples, enable_started_at=None):
+def measured_hold_metrics(reference, samples, enable_started_at=None, position_tolerance=HOLD_POSITION_TOLERANCE_RAD):
     """Reject malformed feedback before computing hold acceptance metrics."""
     if len(reference) != 6 or not all(math.isfinite(q) for q in reference) or not samples:
         raise RuntimeError("measured-pose hold requires a finite reference and fresh samples")
@@ -127,8 +129,8 @@ def measured_hold_metrics(reference, samples, enable_started_at=None):
             raise RuntimeError("measured-pose hold requires finite six-axis feedback")
     errors = [max(abs(s["q"][i] - reference[i]) for s in samples) for i in range(6)]
     velocity = max(abs(v) for s in samples for v in s["dq"])
-    if max(errors) > HOLD_POSITION_TOLERANCE_RAD:
-        raise RuntimeError(f"measured-pose hold exceeded {HOLD_POSITION_TOLERANCE_RAD} rad")
+    if max(errors) > position_tolerance:
+        raise RuntimeError(f"measured-pose hold exceeded {position_tolerance} rad")
     for sample in samples:
         transient = (enable_started_at is not None
                      and math.isfinite(sample.get("t", math.nan))
@@ -137,44 +139,6 @@ def measured_hold_metrics(reference, samples, enable_started_at=None):
         if max(abs(v) for v in sample["dq"]) > speed_limit:
             raise RuntimeError("measured-pose hold exceeded its bounded startup/stationary velocity limit")
     return errors, velocity
-
-
-def cia402_steps(recipe, profile, positions, profile_sha256):
-    """Validate an arm-bound, short sequence without changing any calibration."""
-    if (recipe.get("schema_version") != 1 or recipe.get("profile_sha256") != profile_sha256
-            or profile["bus"].get("protocol", "meow") != "cia402"):
-        raise RuntimeError("CiA402 sequence requires its exact qualified hardware profile")
-    reference = recipe.get("entry_position_rad", [])
-    if (len(positions) != 6 or len(reference) != 6
-            or any(not math.isfinite(v) for v in (*positions, *reference))
-            or any(abs(a - b) > .01 for a, b in zip(positions, reference))):
-        raise RuntimeError("CiA402 sequence requires its stationary entry pose within 0.01 rad")
-    if any(abs(a - b) > tolerance for a, b, tolerance
-           in zip(reference[:5], FOLDED[:5], FOLDED_TOLERANCE)):
-        raise RuntimeError("CiA402 sequence entry must be the documented folded pose")
-    raw = recipe.get("steps", [])
-    # This first deployed recipe is deliberately limited to the tested order.
-    if [s.get("joint") for s in raw] != ["joint_3", "joint_4", "joint_2"]:
-        raise RuntimeError("CiA402 sequence requires qualified J3 -> J4 -> J2 order")
-    target = list(positions)
-    result = []
-    for step, sign, bound in zip(raw, (-1, -1, 1), (.06, .06, .12)):
-        axis = JOINTS.index(step["joint"])
-        delta, duration = step["delta_rad"], step["duration_sec"]
-        if (not math.isfinite(delta) or not .02 <= sign * delta <= bound
-                or not isinstance(duration, int) or isinstance(duration, bool) or not 20 <= duration <= 30):
-            raise RuntimeError("CiA402 sequence exceeds bounded travel/duration")
-        target[axis] += delta
-        for q, joint in zip(target, profile["joints"]):
-            limits = joint["limits"]
-            if not limits["position_lower_rad"] <= q <= limits["position_upper_rad"]:
-                raise RuntimeError("CiA402 sequence target exceeds hardware profile")
-        limits = profile["joints"][axis]["limits"]
-        if (1.875 * abs(delta) / duration > limits["velocity_rad_s"]
-                or 5.774 * abs(delta) / duration**2 > limits["acceleration_rad_s2"]):
-            raise RuntimeError("CiA402 sequence exceeds quintic motion rates")
-        result.append((f"cia402_{step['joint']}", target.copy(), duration))
-    return result
 
 
 def folded_entry_command(profile, positions):
@@ -203,24 +167,19 @@ def validate_measured_startup(profile, positions, velocities, *, legacy_report=F
                    or not math.isfinite(v) for v in (*positions, *velocities))
             or any(abs(v) > STARTUP_RECIPE["stopped_velocity_rad_s"] for v in velocities)):
         raise RuntimeError("measured-pose activation requires finite, stationary six-axis feedback")
+    if profile.get("gui_gr80") is not None:
+        reference = folded_entry_command(profile, positions)
+        if any(abs(q - target) > SDK_FEEDBACK_MARGIN_RAD + POSITION_EPSILON_RAD
+               for q, target in zip(positions, reference)):
+            raise RuntimeError("measured position exceeds SDK feedback tolerance")
+        return reference
     # Reports created by the retired hold-only startup used a wider entry
     # window. Accept those solely for a verified shutdown, never a new startup.
     tolerances = [.15] * 5 if legacy_report else FOLDED_TOLERANCE
-    protocol = profile["bus"].get("protocol", "meow")
-    if (protocol == "meow" or legacy_report) and any(
-            abs(q - nominal) > tolerance + POSITION_EPSILON_RAD
-            for q, nominal, tolerance in zip(positions[:5], FOLDED[:5], tolerances)):
+    if any(abs(q - nominal) > tolerance + POSITION_EPSILON_RAD
+           for q, nominal, tolerance in zip(positions[:5], FOLDED[:5], tolerances)):
         raise RuntimeError(f"measured-pose activation requires the default placement window: {positions}")
-    if protocol == "meow":
-        # The hardware uses the same <=0.01 rad measurement allowance at an
-        # encoder boundary. Keep the raw reading in the report, while matching
-        # its bounded hold target; valid positions are never moved to a preset.
-        return folded_entry_command(profile, positions)
-    for q, joint in zip(positions, profile["joints"]):
-        limits = joint["limits"]
-        if not limits["position_lower_rad"] <= q <= limits["position_upper_rad"]:
-            raise RuntimeError(f"measured-pose feedback exceeds {joint['name']} profile authority: {q}")
-    return list(positions)
+    return folded_entry_command(profile, positions)
 
 
 def verified_measured_hold(profile, prior, digest):
@@ -240,14 +199,17 @@ def verified_measured_hold(profile, prior, digest):
     expected = validate_measured_startup(profile, measured, [0.0] * 6, legacy_report=True)
     if reference != expected or ready.get("target") != reference:
         raise RuntimeError("startup hold reference does not match measured activation")
+    tolerance = SDK_HOLD_POSITION_RAD if profile.get("gui_gr80") is not None else HOLD_POSITION_TOLERANCE_RAD
+    if profile.get("gui_gr80") is not None and hold.get("enable_transient_allowed") is not False:
+        raise RuntimeError("SDK hold requires stationary feedback throughout activation")
     for record in (hold, ready):
         q, errors, speed = record.get("q", []), record.get("max_error_rad", []), record.get("max_velocity_rad_s")
         if (not isinstance(q, list) or not isinstance(errors, list)
                 or len(q) != 6 or len(errors) != 6
                 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                        for v in [*q, *errors])
-                or any(v < 0 or v > HOLD_POSITION_TOLERANCE_RAD for v in errors)
-                or any(abs(a-b) > HOLD_POSITION_TOLERANCE_RAD for a, b in zip(q, reference))
+                or any(v < 0 or v > tolerance for v in errors)
+                or any(abs(a-b) > tolerance for a, b in zip(q, reference))
                 or isinstance(speed, bool) or not isinstance(speed, (int, float))
                 or not math.isfinite(speed) or speed < 0
                 or type(record.get("samples")) is not int or record["samples"] <= 0):
@@ -318,7 +280,7 @@ def startup_steps(profile, positions, velocities, *, align_folded=False, motion_
 
 
 class Probe(Node):
-    def __init__(self, profile, record_commands=False, sequence=None, profile_sha256=None,
+    def __init__(self, profile, record_commands=False,
                  align_folded=False, motion_limits=None, instance=None):
         self.instance = instance or InstanceNames()
         super().__init__("hex_arm_real_commissioning", namespace=self.instance.namespace)
@@ -360,8 +322,6 @@ class Probe(Node):
         self.active_goal = None
         self.hold_reference = None
         self.hold_samples_start = None
-        self.sequence = sequence
-        self.profile_sha256 = profile_sha256
         self.sequence_path_checks = []
         self.align_folded = align_folded
 
@@ -448,9 +408,6 @@ class Probe(Node):
             self.hold_reference = validate_measured_startup(
                 self.profile, self.enable_position_q, [self.velocity.get(name) for name in JOINTS])
         self.check_point(self.hold_reference)
-        if getattr(self, "sequence", None) is not None:
-            steps = cia402_steps(self.sequence, self.profile, self.hold_reference, self.profile_sha256)
-            self.check_sequence_path(self.hold_reference, steps)
         self.hold_samples_start = len(self.samples)
         print("Controllers loaded and configured; DDS ready while hardware INACTIVE", flush=True)
         request = SetHardwareComponentState.Request()
@@ -560,16 +517,17 @@ class Probe(Node):
 
     def spin_hold(self, reference, seconds, start, enable_started_at=None):
         # Check every new batch during the hold, including activation feedback.
+        tolerance = SDK_HOLD_POSITION_RAD if self.profile.get("gui_gr80") is not None else HOLD_POSITION_TOLERANCE_RAD
         if len(self.samples) > start:
-            measured_hold_metrics(reference, self.samples[start:], enable_started_at)
+            measured_hold_metrics(reference, self.samples[start:], enable_started_at, tolerance)
         cursor = len(self.samples)
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             self.spin(min(.05, max(0.0, end - time.monotonic())))
             if len(self.samples) > cursor:
-                measured_hold_metrics(reference, self.samples[cursor:], enable_started_at)
+                measured_hold_metrics(reference, self.samples[cursor:], enable_started_at, tolerance)
                 cursor = len(self.samples)
-        return measured_hold_metrics(reference, self.samples[start:], enable_started_at)
+        return measured_hold_metrics(reference, self.samples[start:], enable_started_at, tolerance)
 
     def check_point(self, positions):
         if len(positions) != 6:
@@ -653,18 +611,6 @@ class Probe(Node):
             if not pairs or not pairs.issubset(allowed_contacts):
                 raise RuntimeError(f"strict MoveIt state rejected: {positions}, contacts={pairs}")
         return result.valid
-
-    def check_sequence_path(self, initial, steps):
-        if not self.validity.wait_for_service(timeout_sec=10.0):
-            raise RuntimeError("strict MoveIt collision service required before sequence activation")
-        previous = list(initial)
-        for index, (label, target, _) in enumerate(steps):
-            for k in range(41):
-                q = [a + (b-a) * k/40 for a, b in zip(previous, target)]
-                self.check_point(q)
-                strict = self.is_valid(q, FOLDED_CONTACTS if index == 0 and k < 40 else frozenset())
-                self.sequence_path_checks.append({"step": label, "q": q, "strict_valid": strict})
-            previous = target
 
     def planning_reference(self, initial):
         return initial
@@ -793,10 +739,6 @@ def main():
                         help="Wait for fresh INACTIVE hardware before preparing controllers")
     parser.add_argument("--hold-current", action="store_true",
                         help="Verify stationary measured-pose holding without the Meow unfolding sequence")
-    parser.add_argument("--cia402-sequence", type=Path,
-                        help="Arm-bound, commissioned J3/J4/J2 sequence; requires strict MoveIt")
-    parser.add_argument("--return-to-start", action="store_true",
-                        help="Reverse the CiA402 sequence after successful validation")
     parser.add_argument("--allow-enable-transient", action="store_true",
                         help="Bound Meow enable/ramp speeds to 0.15 for 0.25 s then 0.05 rad/s; require settled hold before trajectories")
     parser.add_argument("--align-folded", action="store_true",
@@ -811,6 +753,11 @@ def main():
     args = parser.parse_args()
     instance = instance_from_args(args)
     profile = yaml.safe_load(args.profile.read_text())
+    sdk_hold = profile.get("gui_gr80") is not None
+    if sdk_hold:
+        if args.allow_enable_transient or args.align_folded:
+            raise RuntimeError("GUI GR80 starts in stationary measured hold; remove folded alignment and transient options")
+        args.hold_current = True
     motion_limits = resolve_motion_limits(
         profile, json.loads(args.motion_limits) if args.motion_limits else None)
     if args.moveit_ready_token and (not args.activate_controllers
@@ -820,34 +767,23 @@ def main():
         raise RuntimeError("enable transient allowance requires explicit Meow activation")
     if args.align_folded and (args.hold_current or profile["bus"].get("protocol", "meow") != "meow"):
         raise RuntimeError("--align-folded requires the fixed Meow startup")
-    if not profile["calibrated"] or (not args.hold_current and profile["bus"].get("protocol", "meow") != "meow"):
+    if not profile["calibrated"] or profile["bus"].get("protocol", "meow") != "meow":
         raise RuntimeError("requires a calibrated profile; fixed startup requires Meow")
-    if args.hold_current and args.moveit and not args.cia402_sequence:
+    if args.hold_current and args.moveit:
         raise RuntimeError("--moveit requires the fixed ready sequence")
-    if args.cia402_sequence and (not args.hold_current or not args.activate_controllers):
-        raise RuntimeError("CiA402 sequence requires measured-pose controller activation")
-    if args.return_to_start and not args.cia402_sequence:
-        raise RuntimeError("--return-to-start requires a CiA402 sequence")
     profile_sha256 = hashlib.sha256(args.profile.read_bytes()).hexdigest()
-    sequence = yaml.safe_load(args.cia402_sequence.read_text()) if args.cia402_sequence else None
-    if sequence is not None:
-        cia402_steps(sequence, profile, sequence.get("entry_position_rad", []), profile_sha256)
     hold_duration = measured_hold_duration(profile)
     rclpy.init()
-    node = Probe(profile, record_commands=args.record_commands, sequence=sequence,
-                 profile_sha256=profile_sha256, align_folded=args.align_folded,
+    node = Probe(profile, record_commands=args.record_commands,
+                 align_folded=args.align_folded,
                  motion_limits=motion_limits, instance=instance)
     report = {"time": datetime.now(timezone.utc).isoformat(),
               "instance": instance.as_dict(),
               "profile": str(args.profile), "profile_sha256": profile_sha256, "steps": node.steps,
-              "startup_mode": ("commissioned_sequence" if sequence is not None else
-                               "measured_hold" if args.hold_current else "fixed_sequence"),
+              "startup_mode": "measured_hold" if args.hold_current else "fixed_sequence",
               "motion_limits": motion_limits,
-              "hold_position_tolerance_rad": HOLD_POSITION_TOLERANCE_RAD,
+              "hold_position_tolerance_rad": SDK_HOLD_POSITION_RAD if sdk_hold else HOLD_POSITION_TOLERANCE_RAD,
               "hold_velocity_peak_rad_s": HOLD_VELOCITY_PEAK_RAD_S}
-    if sequence is not None:
-        report["sequence"] = sequence
-        report["sequence_sha256"] = hashlib.sha256(args.cia402_sequence.read_bytes()).hexdigest()
     hardware_verified = False
     try:
         if args.activate_controllers:
@@ -904,34 +840,7 @@ def main():
             max_error_after_activation = max(errors_after)
             report["measured_hold"]["post_controller_max_error_rad"] = max_error_after_activation
             report["measured_hold"]["post_controller_max_velocity_rad_s"] = max_velocity_after_activation
-        if sequence is not None:
-            steps = cia402_steps(sequence, profile, hold_reference, profile_sha256)
-            for label, target, duration in steps:
-                node.direct_step(target, duration, label)
-                node.is_valid(node.q())
-            ready = steps[-1][1]
-            start = len(node.samples)
-            errors, velocity = node.spin_hold(ready, READY_HOLD_SECONDS, start)
-            report["ready_hold"] = {"seconds": READY_HOLD_SECONDS, "target": ready, "q": node.q(),
-                                    "max_error_rad": errors, "max_velocity_rad_s": velocity}
-            report["moveit_execution_unlocked"] = node.unlock_moveit_after_hold(args.moveit_ready_token)
-            if args.moveit:
-                if not (node.move_group.wait_for_server(timeout_sec=5.0)
-                        and node.trajectory_executor.wait_for_server(timeout_sec=5.0)):
-                    raise RuntimeError("MoveIt action servers unavailable")
-                target = ready.copy(); target[1] += .015
-                report["moveit"] = node.plan_and_execute(target)
-                report["moveit_return"] = node.plan_and_execute(ready)
-            if args.return_to_start:
-                previous = [hold_reference, *(step[1] for step in steps[:-1])]
-                for index in reversed(range(len(steps))):
-                    label, _, duration = steps[index]
-                    node.direct_step(previous[index], duration, f"return_{label}")
-                    node.is_valid(node.q(), FOLDED_CONTACTS if index == 0 else frozenset())
-                start = len(node.samples)
-                errors, velocity = node.spin_hold(hold_reference, 1.0, start)
-                report["returned_hold"] = {"max_error_rad": errors, "max_velocity_rad_s": velocity}
-        elif args.hold_current:
+        if args.hold_current:
             start = len(node.samples)
             errors, velocity = node.spin_hold(hold_reference, READY_HOLD_SECONDS, start)
             held = node.samples[start:]

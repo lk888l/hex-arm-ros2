@@ -45,6 +45,21 @@ class PrepareProfileTest(unittest.TestCase):
         self.assertEqual(result["joints"][1]["limits"]["position_upper_rad"], 2.09)
         self.assertEqual(result["joints"][5]["limits"]["position_upper_rad"], 2.79)
 
+    def test_only_actual_motion_config_changes_revoke_shared_qualification(self):
+        self.profile["bus"]["shared_mit_qualified"] = True
+        rates = self.profile["joints"][0]["limits"]
+        velocity, acceleration = rates["velocity_rad_s"], rates["acceleration_rad_s2"]
+        unchanged = module.prepare(self.profile, self.urdf, velocity, acceleration)
+        self.assertTrue(unchanged["bus"]["shared_mit_qualified"])
+        for v, a in [(velocity / 2, acceleration), (velocity, acceleration * 1.5)]:
+            changed = module.prepare(self.profile, self.urdf, v, a)
+            self.assertFalse(changed["bus"]["shared_mit_qualified"])
+        self.profile["joints"][0]["motion_feedforward"] = {"positive_nm": 0.2}
+        cleared = module.prepare(self.profile, self.urdf, velocity, acceleration,
+                                 clear_motion_feedforward=True)
+        self.assertFalse(cleared["bus"]["shared_mit_qualified"])
+        self.assertTrue(self.profile["bus"]["shared_mit_qualified"])
+
     def test_default_preserves_positions_and_urdf_still_caps_speed(self):
         result = module.prepare(self.profile, self.urdf, 20.0, 2.0)
         for before, after in zip(self.profile["joints"], result["joints"]):

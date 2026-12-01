@@ -85,7 +85,7 @@ private:
 struct CommandSnapshot
 {
   std::array<double, 6> position{}, velocity{};
-  std::int64_t created_ns{};
+  std::int64_t created_ns{}, sample_time_ns{};
   std::uint64_t sequence{}, generation{};
 };
 

@@ -22,6 +22,13 @@ def value(context, name, default=""):
     return LaunchConfiguration(name, default=str(default)).perform(context)
 
 
+def reject_retired_startup(context):
+    # ROS launch accepts undeclared arguments. A retired trial must never start
+    # the ordinary Meow unfolding sequence by silently ignoring its arguments.
+    if value(context, "startup_sequence") or value(context, "startup_trial", "false").lower() != "false":
+        raise RuntimeError("This driver does not support the retired startup recipe or trial")
+
+
 def boolean(context, name, default=False):
     result = value(context, name, str(default).lower()).lower()
     if result not in ("true", "false"):

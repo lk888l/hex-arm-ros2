@@ -94,7 +94,7 @@ def main():
                         help="Existing installed ROS dependencies, containing setup.bash")
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--check-controller", action="store_true",
-                        help="Also build a separately copied controller using only the installed schema")
+                        help="Also build the controller and its sibling SDK using only the installed schema")
     parser.add_argument("--cargo-target-dir", type=Path,
                         help="Optional existing Cargo cache; defaults to a fresh temporary target")
     parser.add_argument("--output", type=Path, help="Write the final JSON test summary")
@@ -123,6 +123,7 @@ def main():
         if args.check_controller:
             controller = workspace / "controller-only/hex_arm_controller"
             copy_package(source / "src/hex_arm_controller", controller)
+            copy_package(source / "src/hex-arm", controller.parent / "hex-arm")
             schema_link = controller / "proto/robot_api.proto"
             schema_link.unlink()
             schema_link.symlink_to("../../missing-source-protocol/robot_api.proto")
@@ -130,7 +131,7 @@ def main():
             schema = install / "share/hex_arm_protocol/proto/robot_api.proto"
             assert schema.is_file()
             target = args.cargo_target_dir.resolve() if args.cargo_target_dir else workspace / "cargo-target"
-            run(["cargo", "build", "--release", "--locked", "--offline", "--no-default-features",
+            run(["cargo", "build", "--release", "--locked", "--offline",
                  "--bin", "hex_arm_controller", "--manifest-path", controller / "Cargo.toml"],
                 cwd=controller, underlay=underlay, overlay=install,
                 extra_env={"CARGO_TARGET_DIR": str(target), "HEX_ARM_PROTO_FILE": str(schema)})

@@ -9,6 +9,9 @@ ARG SOURCE_REVISION=development
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /tmp/hex-arm-build
 COPY src ./src
+COPY --from=hex_arm_sdk Cargo.toml README.md ./src/hex-arm/
+COPY --from=hex_arm_sdk src ./src/hex-arm/src
+COPY hex_arm.repos .
 COPY config ./config
 COPY scripts ./scripts
 COPY docker ./docker
@@ -22,13 +25,12 @@ RUN source /opt/ros/jazzy/setup.bash \
       --packages-up-to hex_arm_moveit_config --executor sequential \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
                    -DCMAKE_PREFIX_PATH=/opt/hex-arm-zenoh \
-                   -DHEX_ARM_BUILD_COMMISSIONING=OFF \
  && python3 scripts/test-runtime-install.py /opt/hex-arm \
  && release_args=() \
  && if [[ "$RELEASE_BUILD" == 1 ]]; then release_args=(--release --review-file docker/release-base.json); fi \
  && python3 scripts/runtime-manifest.py build --source . --prefix /opt/hex-arm \
       --build-image "$BUILD_IMAGE" --source-revision "$SOURCE_REVISION" \
-      --build-flags='Release;BUILD_TESTING=OFF;HEX_ARM_BUILD_COMMISSIONING=OFF;merge-install' \
+      --build-flags='Release;BUILD_TESTING=OFF;merge-install' \
       "${release_args[@]}" --output /opt/hex-arm/share/hex_arm_runtime/build-manifest.json
 
 FROM ${BUILD_IMAGE} AS runtime

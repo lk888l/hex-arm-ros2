@@ -206,9 +206,17 @@ class CalibrationTest(unittest.TestCase):
 
     def test_candidate_revokes_authority_and_preserves_tuning_and_limits(self):
         source = source_profile()
+        source["bus"]["shared_mit_qualified"] = True
+        for joint in source["joints"]:
+            joint["measured_raw_nm_per_nm_if_factory_missing"] = 1.25
         original = copy.deepcopy(source)
-        rows, _, _ = analyse(source)
-        candidate = cal.candidate_profile(source, rows, "can2", BINDING, records())
+        data = records()
+        data[0]["identity"]["serial_number"] += 1000
+        rows, _, _ = analyse(source, data, replace_arm=True)
+        candidate = cal.candidate_profile(source, rows, "can2", BINDING, data)
+        self.assertFalse(candidate["bus"]["shared_mit_qualified"])
+        self.assertNotIn("measured_raw_nm_per_nm_if_factory_missing", candidate["joints"][0])
+        self.assertEqual(candidate["joints"][1]["measured_raw_nm_per_nm_if_factory_missing"], 1.25)
         self.assertFalse(candidate["validated"])
         self.assertFalse(candidate["calibrated"])
         self.assertEqual(source, original)

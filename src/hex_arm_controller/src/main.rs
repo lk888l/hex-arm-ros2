@@ -1,5 +1,5 @@
 //! Production driver process: profile -> motor backend -> runtime -> protocol.
-//! Historical motion/recovery commands live in the opt-in hex_arm_commission binary.
+//! Hardware dispatches calibrated joint references through the hex-arm SDK.
 use anyhow::{Context, Result};
 use clap::Parser;
 use hex_arm_controller::{
@@ -13,7 +13,7 @@ use std::{fmt, path::PathBuf, sync::Arc};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(about = "Firefly Y6 Meow production driver (legacy CiA402 opt-in)")]
+#[command(about = "Firefly Y6 shared compressed MIT driver")]
 struct Arguments {
     #[arg(long)]
     profile: PathBuf,
@@ -147,7 +147,7 @@ async fn shutdown_with_report(runtime: &ArmRuntime, path: Option<&std::path::Pat
 async fn run_normal_control(
     arguments: &Arguments,
     profile: Arc<HardwareProfile>,
-    dynamics: hex_arm_dynamics::ArmDynamics,
+    dynamics: hex_arm_controller::payload_dynamics::ProfileDynamics,
 ) -> Result<()> {
     let zenoh_config = build_zenoh_config(arguments)?;
     let session = zenoh::open(zenoh_config)
@@ -165,10 +165,9 @@ async fn run_normal_control(
         Arc::new(MockBackend::new())
     } else {
         match profile.bus.protocol {
-            #[cfg(feature = "legacy")]
-            MotorProtocol::Cia402 => Arc::new(hex_arm_controller::motor::RealBackend::open(profile.clone()).await?),
-            #[cfg(not(feature = "legacy"))]
-            MotorProtocol::Cia402 => anyhow::bail!("production driver supports Meow / SocketCAN only; legacy CiA402 requires --features legacy"),
+            MotorProtocol::Cia402 => {
+                anyhow::bail!("CiA402 hardware is unsupported; shared Meow MIT is required")
+            }
             MotorProtocol::Meow => Arc::new(MeowBackend::open(profile.clone()).await?),
         }
     };

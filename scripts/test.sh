@@ -10,29 +10,22 @@ set -u
 export PYTHONDONTWRITEBYTECODE=1
 
 case "${level}" in
-  unit|legacy)
+  unit)
     python3 scripts/test-runtime-packaging.py
     python3 scripts/test-transport-benchmark.py
     python3 scripts/test-direct-transport.py
     bash scripts/test-supervised-real-launch.sh
     python3 scripts/test-shutdown-ack.py
-    python3 scripts/test-read-cia402-state.py
     python3 scripts/test-read-meow-state.py
     python3 scripts/test-calibrate-zero.py
     python3 scripts/test-import-gui-mit-profile.py
-    python3 scripts/test-commission-cia402.py
     python3 scripts/test-check-joint-direction.py
     python3 scripts/test-prepare-moveit-profile.py
-    cargo_features=()
-    if [[ "${level}" == legacy ]]; then
-      cargo_features=(--features legacy)
-    else
-      cargo fmt --manifest-path src/hex_arm_controller/Cargo.toml --check
-      CARGO_TARGET_DIR="${workspace_dir}/build/hex_arm_controller/cargo" \
-        cargo clippy --locked --manifest-path src/hex_arm_controller/Cargo.toml --all-targets -- -D warnings
-    fi
+    cargo fmt --manifest-path src/hex_arm_controller/Cargo.toml --check
     CARGO_TARGET_DIR="${workspace_dir}/build/hex_arm_controller/cargo" \
-      cargo test --locked --manifest-path src/hex_arm_controller/Cargo.toml "${cargo_features[@]}"
+      cargo clippy --locked --manifest-path src/hex_arm_controller/Cargo.toml --all-targets -- -D warnings
+    CARGO_TARGET_DIR="${workspace_dir}/build/hex_arm_controller/cargo" \
+      cargo test --locked --manifest-path src/hex_arm_controller/Cargo.toml
     colcon test --event-handlers console_direct+ \
       --packages-select \
         hex_arm_msgs \
@@ -43,6 +36,10 @@ case "${level}" in
         hex_arm_moveit_runtime \
         hex_arm_moveit_config
     colcon test-result --verbose
+    ;;
+  action-can)
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${workspace_dir}/build/hex_arm_controller/cargo}" \
+      python3 scripts/test-action-can.py "${@:2}"
     ;;
   protocol)
     python3 src/hex_arm_bringup/test/test_protocol_smoke.py
@@ -57,7 +54,7 @@ case "${level}" in
     python3 src/hex_arm_bringup/test/test_gz_trajectory.py
     ;;
   *)
-    echo "usage: $0 {unit|legacy|protocol|mock|gz|portability [options]}" >&2
+    echo "usage: $0 {unit|action-can|protocol|mock|gz|portability [options]}" >&2
     exit 2
     ;;
 esac

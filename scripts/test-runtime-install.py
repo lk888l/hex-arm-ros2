@@ -62,7 +62,7 @@ def check(prefix):
         if path.is_symlink() and not path.resolve().is_relative_to(prefix):
             raise RuntimeError(f"runtime artifact links outside install tree: {path}")
     if (prefix / "lib/hex_arm_controller/hex_arm_commission").exists():
-        raise RuntimeError("production install contains opt-in commissioning binary")
+        raise RuntimeError("production install contains the retired commissioning binary")
     if ((prefix / "share/hex_arm_bridge").exists() or (prefix / "lib/hex_arm_bridge").exists()
             or list(prefix.glob("lib/python*/site-packages/hex_arm_bridge"))):
         raise RuntimeError("production install contains the removed bridge backend")

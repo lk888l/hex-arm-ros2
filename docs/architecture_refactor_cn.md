@@ -1,5 +1,7 @@
 # Firefly Y6 运行架构与迁移
 
+> 此页记录旧架构的历史验收。当前 SDK 版本的构建与真机入口见 [工程说明](../README_cn.md)。
+
 本文保留第一阶段迁移及当时的验收记录。第二阶段的并发修复、模块拆分、
 性能采集和发布契约见 [运行优化说明](runtime_optimization_cn.md)。
 当前已删除 Python bridge，使用 [C++ Zenoh 直连](zenoh_direct_transport_cn.md)；下文架构图为历史状态。

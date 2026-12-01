@@ -4,10 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-#[cfg(not(feature = "legacy"))]
 use hex_meow_motor as mapping_motor;
-#[cfg(feature = "legacy")]
-use hex_motor as mapping_motor;
 use mapping_motor::cia402::CompressedMitMapping;
 use serde::Deserialize;
 
@@ -41,9 +38,23 @@ pub struct HardwareProfile {
     /// controlled seventh axis.
     #[serde(default)]
     pub tip_payload: Option<TipPayloadProfile>,
+    /// A GR80 installation imported from hachimeow-gui. Its optional torque
+    /// factors override factory values and its drive ceilings are read back.
+    #[serde(default)]
+    pub gui_gr80: Option<GuiGr80Installation>,
     pub bus: BusProfile,
     pub controller: ControllerProfile,
     pub joints: Vec<JointProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuiGr80Installation {
+    pub factor: [Option<f64>; 6],
+    pub jaw_rad_per_rev: f64,
+    pub jaw_offset_rad: f64,
+    /// Model pose at capture, used by both the fixed tool geometry and gravity.
+    pub jaw_position_rad: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +82,12 @@ pub struct BusProfile {
     pub adapter_vid: u16,
     pub adapter_pid: u16,
     pub heartbeat_node_id: u8,
+    /// Explicit commissioning of this installation for shared compressed MIT.
+    #[serde(default)]
+    pub shared_mit_qualified: bool,
+    /// Reviewed 0x4572 ceilings, in joint order. Omission keeps the original ceilings.
+    #[serde(default)]
+    pub shared_mit_drive_limit_permille: Option<[u16; 6]>,
     pub hardware_timestamp: bool,
     /// When enabled, joint_N must use CANopen node N. This locks the verified
     /// Firefly Y6 field wiring without preventing other profiles from using an
@@ -196,6 +213,10 @@ pub struct JointProfile {
     pub direction: i8,
     pub zero_offset_rad: f32,
     pub torque_scale: f32,
+    /// Per-device measured raw Nm per physical output Nm. Only used when
+    /// the SDK successfully reads the node but finds no valid factory record.
+    #[serde(default)]
+    pub measured_raw_nm_per_nm_if_factory_missing: Option<f64>,
     #[serde(default = "default_gravity_compensation_scale")]
     pub gravity_compensation_scale: f32,
     /// Independent clamp on scaled gravity, before motor-unit conversion.
@@ -363,6 +384,26 @@ impl HardwareProfile {
             anyhow::ensure!(
                 self.bus.protocol == MotorProtocol::Meow,
                 "shutdown damping requires Meow"
+            );
+        }
+        if let Some(gui) = &self.gui_gr80 {
+            anyhow::ensure!(
+                self.tip_payload.as_ref().is_some_and(|p| p.auxiliary_node_id == 15)
+                    && self.bus.protocol == MotorProtocol::Meow
+                    && self.bus.direct_joint_mapping
+                    && self.bus.shared_mit_drive_limit_permille.is_some(),
+                "GUI GR80 requires a mounted node 15 and six direct Meow axes with known drive ceilings"
+            );
+            anyhow::ensure!(
+                gui.factor
+                    .iter()
+                    .flatten()
+                    .all(|f| f.is_finite() && *f > 0.0)
+                    && gui.jaw_rad_per_rev.is_finite()
+                    && gui.jaw_rad_per_rev != 0.0
+                    && gui.jaw_offset_rad.is_finite()
+                    && (-0.266..=0.0).contains(&gui.jaw_position_rad),
+                "invalid GUI installation calibration or GR80 jaw position"
             );
         }
         anyhow::ensure!(
@@ -555,6 +596,13 @@ impl HardwareProfile {
                     .validate(&joint.limits)
                     .with_context(|| joint.name.clone())?;
             }
+            if let Some(factor) = joint.measured_raw_nm_per_nm_if_factory_missing {
+                anyhow::ensure!(
+                    factor.is_finite() && factor > 0.,
+                    "{} measured_raw_nm_per_nm_if_factory_missing must be finite and positive",
+                    joint.name
+                );
+            }
             if let Some(limit) = joint.gravity_compensation_limit_nm {
                 anyhow::ensure!(
                     limit.is_finite() && limit >= 0.0 && limit <= joint.limits.torque_nm,
@@ -649,6 +697,23 @@ impl HardwareProfile {
                 joint.name
             );
         }
+        if self.bus.shared_mit_qualified {
+            let caps = self.bus.shared_mit_drive_limit_permille.context(
+                "shared_mit_qualified requires reviewed shared_mit_drive_limit_permille values",
+            )?;
+            for (cap, j) in caps.into_iter().zip(&self.joints) {
+                anyhow::ensure!(cap<j.kp_kd_torque_permille.min(j.torque_permille),"{} shared drive ceiling must leave room for PD and compressed feed-forward quantization",j.name);
+            }
+        }
+        if let Some(caps) = self.bus.shared_mit_drive_limit_permille {
+            for (cap, joint) in caps.into_iter().zip(&self.joints) {
+                anyhow::ensure!(
+                    cap > 0 && cap <= joint.torque_permille,
+                    "{} shared MIT drive ceiling must be within the reviewed total torque limit",
+                    joint.name
+                );
+            }
+        }
         let mut auxiliary_nodes = HashSet::new();
         for node_id in &self.bus.auxiliary_node_ids {
             anyhow::ensure!(
@@ -727,11 +792,28 @@ impl HardwareProfile {
 
     /// Validate protocol-specific command representation before enabling.
     /// CiA402 compressed MIT keeps its verified single-turn seam guard;
-    /// Meow uses signed Q8.24 multi-turn position targets.
+    /// Meow feedback uses signed Q8.24. A qualified SDK installation must also
+    /// encode its command window in the shared compressed mapping.
     pub fn validate_single_turn_command_windows(&self) -> Result<()> {
         for joint in &self.joints {
             let mapping = joint.compressed_mapping();
             if self.bus.protocol == MotorProtocol::Meow {
+                if self.bus.shared_mit_qualified {
+                    let shared = hex_arm::hardware::BusConfig::firefly_y6(None).mapping;
+                    anyhow::ensure!(
+                        mapping.position_min >= shared.position_min
+                            && mapping.position_max <= shared.position_max,
+                        "{} calibrated window cannot be encoded by the shared MIT position range",
+                        joint.name
+                    );
+                    let velocity = joint.limits.velocity_rad_s / TAU;
+                    anyhow::ensure!(
+                        velocity.is_finite()
+                            && velocity <= shared.velocity_max.min(-shared.velocity_min),
+                        "{} velocity limit exceeds the shared MIT range",
+                        joint.name
+                    );
+                }
                 anyhow::ensure!(
                     [mapping.position_min, mapping.position_max]
                         .iter()
@@ -850,6 +932,15 @@ impl JointProfile {
     }
 }
 
+impl IdentityFingerprint {
+    pub(crate) fn matches(&self, actual: &hex_meow_motor::types::MotorIdentity) -> bool {
+        self.vendor_id == actual.vendor_id
+            && self.product_code == actual.product_code
+            && self.revision == actual.revision_number
+            && self.serial_number == actual.serial_number
+    }
+}
+
 #[cfg(test)]
 impl IdentityFingerprint {
     pub fn test_value() -> Self {
@@ -866,11 +957,6 @@ impl IdentityFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "legacy")]
-    use crate::conversion::{ros_target_to_motor, RosTarget};
-    #[cfg(feature = "legacy")]
-    use mapping_motor::cia402::{compressed_mit::packed_target_words, CompressedMitTarget};
-
     #[test]
     fn shutdown_damping_configuration_is_bounded() {
         let valid = ShutdownDamping {
@@ -909,6 +995,7 @@ mod tests {
             urdf_path,
             gravity_vector_base_m_s2: [0.0, 0.0, -9.81],
             tip_payload: None,
+            gui_gr80: None,
             bus: BusProfile {
                 protocol: MotorProtocol::Cia402,
                 transport: BusTransport::GsUsb,
@@ -917,6 +1004,8 @@ mod tests {
                 adapter_vid: 1,
                 adapter_pid: 2,
                 heartbeat_node_id: 16,
+                shared_mit_qualified: false,
+                shared_mit_drive_limit_permille: None,
                 hardware_timestamp: true,
                 direct_joint_mapping: false,
                 auxiliary_node_ids: Vec::new(),
@@ -944,6 +1033,7 @@ mod tests {
                     direction: 1,
                     zero_offset_rad: 0.0,
                     torque_scale: 1.0,
+                    measured_raw_nm_per_nm_if_factory_missing: None,
                     gravity_compensation_scale: 1.0,
                     gravity_compensation_limit_nm: None,
                     motion_feedforward: None,
@@ -1516,65 +1606,6 @@ default_kd: 0.3
         profile.joints[0].direction = -1;
         let mapping = profile.joints[0].compressed_mapping();
         assert!(mapping.position_min < mapping.position_max);
-    }
-
-    #[test]
-    #[cfg(feature = "legacy")]
-    fn compressed_gain_mapping_uses_motor_torque_scale_and_two_times_default_boundary() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut profile = valid_profile(file.path().display().to_string());
-        let joint = &mut profile.joints[0];
-        joint.torque_scale = 0.8;
-        joint.default_kp = 10.0;
-        joint.default_kd = 1.5;
-
-        let mapping = joint.compressed_mapping();
-        assert!(
-            (mapping.kp_max - 2.0 * joint.default_kp * TAU * joint.torque_scale).abs() < 1.0e-5
-        );
-        assert!(
-            (mapping.kd_max - 2.0 * joint.default_kd * TAU * joint.torque_scale).abs() < 1.0e-5
-        );
-
-        let gain_codes = |kp_nm_rad: f32, kd_nm_s_rad: f32| {
-            let motor = ros_target_to_motor(
-                RosTarget {
-                    position_rad: 0.0,
-                    velocity_rad_s: 0.0,
-                    torque_nm: 0.0,
-                    kp_nm_rad,
-                    kd_nm_s_rad,
-                },
-                joint,
-            );
-            let target = CompressedMitTarget {
-                position: motor.position_rev,
-                velocity: motor.velocity_rev_s,
-                torque: motor.torque_nm,
-                kp: motor.kp_nm_rev,
-                kd: motor.kd_nm_s_rev,
-            };
-            let (lower, upper) = packed_target_words(&target, &mapping);
-            let kp_code = (((upper & 0x0f) << 8) | ((lower >> 24) & 0xff)) as u16;
-            let kd_code = ((lower >> 12) & 0x0fff) as u16;
-            (motor, kp_code, kd_code)
-        };
-
-        let (default, default_kp_code, default_kd_code) =
-            gain_codes(joint.default_kp, joint.default_kd);
-        assert_eq!((default_kp_code, default_kd_code), (2047, 2047));
-        assert!(default.kp_nm_rev < mapping.kp_max);
-        assert!(default.kd_nm_s_rev < mapping.kd_max);
-
-        let (boundary, boundary_kp_code, boundary_kd_code) =
-            gain_codes(2.0 * joint.default_kp, 2.0 * joint.default_kd);
-        assert_eq!((boundary_kp_code, boundary_kd_code), (4095, 4095));
-        assert!((boundary.kp_nm_rev - mapping.kp_max).abs() < 1.0e-5);
-        assert!((boundary.kd_nm_s_rev - mapping.kd_max).abs() < 1.0e-5);
-
-        let (outside, _, _) = gain_codes(2.001 * joint.default_kp, 2.001 * joint.default_kd);
-        assert!(outside.kp_nm_rev > mapping.kp_max);
-        assert!(outside.kd_nm_s_rev > mapping.kd_max);
     }
 
     #[test]

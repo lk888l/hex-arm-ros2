@@ -69,9 +69,9 @@ impl ArmRuntime {
         let mut tau = Vec::with_capacity(DOF);
         let mut temp = Vec::with_capacity(DOF);
         for (state, joint) in feedback.joints.iter().zip(&self.profile.joints) {
-            q.push(motor_position_to_ros(state.position_rev, joint));
-            dq.push(motor_velocity_to_ros(state.velocity_rev_s, joint));
-            tau.push(motor_torque_to_ros(state.torque_nm, joint));
+            q.push(state.position_rad(joint));
+            dq.push(state.velocity_rad_s(joint));
+            tau.push(state.effort_nm(joint));
             temp.push(state.temperature_c);
         }
         (q, dq, tau, temp)
@@ -97,7 +97,7 @@ impl ArmRuntime {
         };
         for (index, (state, joint)) in feedback.joints.iter().zip(&self.profile.joints).enumerate()
         {
-            let position_rad = motor_position_to_ros(state.position_rev, joint);
+            let position_rad = state.position_rad(joint);
             let margin = if mode == OperatingMode::GravityComp {
                 self.profile.controller.hand_guiding_position_margin_rad
             } else {
@@ -124,7 +124,7 @@ impl ArmRuntime {
                 ));
             }
 
-            let velocity_rad_s = motor_velocity_to_ros(state.velocity_rev_s, joint);
+            let velocity_rad_s = state.velocity_rad_s(joint);
             let measured_speed_limit = hand_guiding_limits.map_or(
                 joint.limits.velocity_rad_s + joint.limits.measured_velocity_margin_rad_s,
                 |limits| limits[index],
@@ -140,7 +140,7 @@ impl ArmRuntime {
                     ),
                 ));
             }
-            let torque_nm = motor_torque_to_ros(state.torque_nm, joint);
+            let torque_nm = state.effort_nm(joint);
             let torque_limit_nm = self
                 .backend
                 .measured_torque_limit_nm(index)

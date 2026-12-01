@@ -89,11 +89,11 @@ class RuntimePackagingTest(unittest.TestCase):
         (self.prefix / "share/hex_arm_runtime/build-manifest.json").unlink()
         with self.assertRaisesRegex(ValueError, "production build manifest missing"):
             manifest.run_manifest(self.prefix, self.profile)
-        result = manifest.run_manifest(self.prefix, self.profile, allow_development=True, scope="startup",
-                                       launch_argument=["ros2", "launch", "startup.launch.py"])
+        result = manifest.run_manifest(self.prefix, self.profile, allow_development=True, scope="bringup",
+                                       launch_argument=["ros2", "launch", "real.launch.py"])
         self.assertEqual(result["inputs"]["provenance"]["kind"], "development-install")
-        self.assertEqual(result["inputs"]["launch"]["scope"], "startup")
-        self.assertEqual(result["inputs"]["launch"]["arguments"][-1], "startup.launch.py")
+        self.assertEqual(result["inputs"]["launch"]["scope"], "bringup")
+        self.assertEqual(result["inputs"]["launch"]["arguments"][-1], "real.launch.py")
 
     def test_modified_build_manifest_rejected(self):
         self.write("share/hex_arm_runtime/build-manifest.json", json.dumps({"inputs": {}, "inputs_sha256": "stale"}))

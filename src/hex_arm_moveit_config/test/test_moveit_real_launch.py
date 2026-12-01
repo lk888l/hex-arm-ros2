@@ -1,6 +1,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 import pytest
 import copy
 import json
@@ -20,6 +21,7 @@ from launch_ros.actions import Node
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 LAUNCH_FILE = PACKAGE_ROOT / "launch" / "moveit_real.launch.py"
+PROFILE = str(PACKAGE_ROOT.parents[1] / "config/hardware/firefly_y6.meow_mit.example.yaml")
 
 
 def _module():
@@ -49,7 +51,7 @@ def _context(enable_execution: bool, publish_world_tf: bool = True) -> LaunchCon
     context = LaunchContext()
     context.launch_configurations.update(
         {
-            "hardware_profile": "/tmp/validated.local.yaml",
+            "hardware_profile": PROFILE,
             "zenoh_connect": "",
             "enable_execution": str(enable_execution).lower(),
             "startup_ready": "true",
@@ -75,8 +77,6 @@ def test_public_launch_defaults_to_plan_only() -> None:
         "dynamics_limits",
         "planning_limits_file",
         "startup_ready",
-        "startup_sequence",
-        "startup_trial",
         "align_folded",
         "allow_enable_transient",
         "publish_world_tf",
@@ -176,6 +176,36 @@ def test_moveit_cannot_publish_a_competing_hardware_description() -> None:
         config = _module()._build_moveit_config(enabled).to_dict()
         assert config["publish_robot_description"] is False
         assert config["publish_robot_description_semantic"] is True
+
+
+@pytest.mark.parametrize("execution", [False, True])
+def test_gui_profile_mounts_gr80_and_plans_to_its_tcp(tmp_path, monkeypatch, execution):
+    module = _module()
+    build_config = module._build_moveit_config
+    configurations = []
+
+    def record_config(*args):
+        config = build_config(*args)
+        configurations.append(config)
+        return config
+
+    profile = yaml.safe_load(Path(PROFILE).read_text())
+    profile["gui_gr80"] = {"jaw_position_rad": -.12}
+    path = tmp_path / "gui-gr80.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    context = _context(execution)
+    context.launch_configurations["hardware_profile"] = str(path)
+    monkeypatch.setattr(module, "_build_moveit_config", record_config)
+    monkeypatch.setattr(module, "_move_group_environment", lambda: {})
+    module._launch_setup(context)
+    config, = configurations
+    urdf = ET.fromstring(config.robot_description["robot_description"])
+    srdf = ET.fromstring(config.robot_description_semantic["robot_description_semantic"])
+    assert len(urdf.findall("link[@name='gr80_base']/collision")) == 2
+    assert srdf.find("group[@name='arm']/chain").get("tip_link") == "gr80_tcp"
+    tool_pairs = [(pair.get("link1"), pair.get("link2")) for pair in srdf.findall("disable_collisions")
+                  if "gr80_base" in (pair.get("link1"), pair.get("link2"))]
+    assert tool_pairs == [("link_6", "gr80_base")]
 
 
 def test_execution_launch_builds_only_the_strict_semantic_model(monkeypatch) -> None:
@@ -330,10 +360,10 @@ def test_executing_launch_delays_rviz_until_its_verified_startup_event(monkeypat
         for index in range(1, 7)
     }
     handlers = [action.event_handler for action in actions if isinstance(action, RegisterEventHandler)]
-    event = module.StartupVerified("/tmp/validated.local.yaml", token)
+    event = module.StartupVerified(PROFILE, token)
     handler = next(handler for handler in handlers if handler.matches(event))
     assert not handler.matches(module.StartupVerified("/tmp/other.yaml", token))
-    assert not handler.matches(module.StartupVerified("/tmp/validated.local.yaml", "b" * 32))
+    assert not handler.matches(module.StartupVerified(PROFILE, "b" * 32))
     assert not handler.matches(module.Shutdown(reason="startup failed"))
     rviz = next(action for action in handler.entities if isinstance(action, Node))
     context.launch_configurations["use_rviz"] = "false"
@@ -513,13 +543,11 @@ def test_launch_forwards_the_selected_dynamic_configuration(monkeypatch):
     context.launch_configurations.update(position_limits="hardware", dynamics_limits="custom",
                                          planning_limits_file="/tmp/dynamics.yaml")
     module._launch_setup(context)
-    assert selected == [(True, "/tmp/validated.local.yaml", "hardware", "custom", "/tmp/dynamics.yaml")]
+    assert selected == [(True, yaml.safe_load(Path(PROFILE).read_text()), "hardware", "custom", "/tmp/dynamics.yaml")]
 
 
 @pytest.mark.parametrize("arguments", [
-    {"startup_sequence": "/tmp/legacy-sequence.yaml"},
     {"align_folded": True},
-    {"startup_sequence": "/tmp/legacy-sequence.yaml", "startup_trial": True},
 ])
 def test_real_moveit_restores_explicit_startup_options(arguments):
     result = _module()._bringup_arguments("/tmp/profile.yaml", "", True, **arguments)
@@ -527,13 +555,15 @@ def test_real_moveit_restores_explicit_startup_options(arguments):
         assert result[name] == (str(option).lower() if isinstance(option, bool) else option)
 
 
-@pytest.mark.parametrize("arguments", [{"align_folded": True}, {"startup_trial": True},
-    {"startup_sequence": "/tmp/recipe.yaml", "startup_trial": True}])
+@pytest.mark.parametrize("arguments", [{"align_folded": True}, {"allow_enable_transient": True}])
 def test_startup_motion_options_still_require_activation(arguments):
     with pytest.raises(RuntimeError, match="explicit execution"):
         _module()._bringup_arguments("/tmp/profile.yaml", "", False, **arguments)
 
 
-def test_startup_trial_requires_qualified_sequence():
-    with pytest.raises(RuntimeError, match="arm-bound sequence"):
-        _module()._bringup_arguments("/tmp/profile.yaml", "", True, startup_trial=True)
+@pytest.mark.parametrize("key,setting", [("startup_sequence", "/tmp/old.yaml"), ("startup_trial", "true")])
+def test_retired_startup_modes_stop_before_loading_real_bringup(key, setting):
+    context = _context(True)
+    context.launch_configurations[key] = setting
+    with pytest.raises(RuntimeError, match="retired startup"):
+        _module()._launch_setup(context)

@@ -100,7 +100,7 @@ impl ArmRuntime {
                 .joints
                 .iter()
                 .zip(&self.profile.joints)
-                .all(|(f, j)| motor_velocity_to_ros(f.velocity_rev_s, j).abs() <= 0.02),
+                .all(|(f, j)| f.velocity_rad_s(j).abs() <= 0.02),
             "damped stop requires stationary feedback"
         );
         {
@@ -200,8 +200,7 @@ impl ArmRuntime {
                     .zip(&self.profile.joints)
                     .zip(folded)
                     .all(|((f, j), q)| {
-                        (motor_position_to_ros(f.position_rev, j) - q).abs() <= 0.02
-                            && motor_velocity_to_ros(f.velocity_rev_s, j).abs() <= 0.02
+                        (f.position_rad(j) - q).abs() <= 0.02 && f.velocity_rad_s(j).abs() <= 0.02
                     });
             if settled {
                 let since = settled_since.get_or_insert_with(Instant::now);

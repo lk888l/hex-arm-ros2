@@ -80,6 +80,10 @@ def already_folded_reference(profile, positions):
 
 def measured_folded_reentry(node, report):
     """Return a stationary startup-window contact pose through the original axis order."""
+    # The gripper can start anywhere within the arm limits. The legacy special
+    # path through known bare-arm contacts was surveyed only near the fold.
+    if node.profile.get("gui_gr80") is not None:
+        return False
     if node.profile.get("bus", {}).get("protocol", "meow") != "meow":
         return False
     try:
@@ -359,16 +363,10 @@ def main():
     if prior.get("startup_mode") == "measured_hold":
         startup.verified_measured_hold(
             profile, prior, hashlib.sha256(args.profile.read_bytes()).hexdigest())
-    sequence = None
     ready = startup.READY
-    if profile.get("bus", {}).get("protocol", "meow") == "cia402":
-        digest = hashlib.sha256(args.profile.read_bytes()).hexdigest()
-        if prior.get("profile_sha256") != digest or "sequence" not in prior:
-            raise RuntimeError("CiA402 normal stop requires this launch's arm-bound startup evidence")
-        reference = prior["measured_hold"]["reference_q"]
-        sequence = startup.cia402_steps(prior["sequence"], profile, reference, digest)
-        ready = sequence[-1][1]
-    elif not profile.get("controller", {}).get("shutdown_damping"):
+    if profile.get("bus", {}).get("protocol", "meow") != "meow":
+        raise RuntimeError("normal stop requires a Meow profile")
+    if not profile.get("controller", {}).get("shutdown_damping"):
         raise RuntimeError("damping is not configured")
     rclpy.init()
     node = StopProbe(profile, motion_limits=prior.get("motion_limits"), instance=instance)
@@ -411,20 +409,6 @@ def main():
         node.wait_stationary(ready)
         report["ready_q"] = node.q()
         report["ready_completed"] = True
-        if sequence is not None:
-            report["phase"] = "return_to_folded"
-            node.check_sequence_path(reference, sequence)
-            previous = [reference, *(step[1] for step in sequence[:-1])]
-            for index in reversed(range(len(sequence))):
-                label, _, duration = sequence[index]
-                node.direct_step(previous[index], duration, f"return_{label}")
-                node.is_valid(node.q(), startup.FOLDED_CONTACTS if index == 0 else frozenset())
-            node.wait_stationary(reference)
-            report.update(folded_q=node.q(), motion_completed=True)
-            node.monitor_motion = False
-            node.deactivate()
-            report.update(passed=True, phase="disabled_confirmed")
-            return
         report["phase"] = "damping"
         report["damping_started_at"] = time.monotonic()
         client = node.create_client(Trigger, instance.ros_name("hex_arm/damped_stop"))

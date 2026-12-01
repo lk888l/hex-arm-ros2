@@ -55,6 +55,8 @@ def prepare(profile, urdf, velocity, acceleration, full_range=False, clear_motio
                                acceleration_rad_s2=acceleration)
         if clear_motion_feedforward:
             joint.pop("motion_feedforward", None)
+    if result["joints"] != profile["joints"]:
+        result["bus"]["shared_mit_qualified"] = False
     return result
 
 

@@ -27,8 +27,9 @@ def load(package, filename):
 
 def context(**overrides):
     ctx = LaunchContext()
+    profile = Path(__file__).resolve().parents[3] / "config/hardware/firefly_y6.meow_mit.example.yaml"
     ctx.launch_configurations.update(dict(
-        hardware_profile="/tmp/unused-profile.yaml", zenoh_connect="", enable_execution="true",
+        hardware_profile=str(profile), zenoh_connect="", enable_execution="true",
         startup_ready="true", publish_world_tf="false", use_rviz="false", shutdown_scope="arm"))
     ctx.launch_configurations.update(overrides)
     return ctx
@@ -57,15 +58,17 @@ def test_standard_moveit_execution_starts_only_after_matching_startup(monkeypatc
     module = load("hex_arm_moveit_config", "moveit_real.launch.py")
     monkeypatch.setattr(module, "_build_moveit_config", lambda *args: fake_config())
     monkeypatch.setattr(module, "_move_group_environment", lambda: pytest.fail("custom runtime used"))
-    actions = module._launch_setup(context(use_custom_runtime="false"))
+    ctx = context(use_custom_runtime="false")
+    profile = ctx.launch_configurations["hardware_profile"]
+    actions = module._launch_setup(ctx)
     assert all(node.node_package != "moveit_ros_move_group" for node in actions if isinstance(node, Node))
     handlers = [item.event_handler for item in actions if isinstance(item, RegisterEventHandler)]
-    event = StartupVerified("/tmp/unused-profile.yaml", "", "")
+    event = StartupVerified(profile, "", "")
     ready = [handler for handler in handlers if handler.matches(event)]
     assert len(ready) == 1
     started = ready[0].handle(event, LaunchContext())
     assert any(isinstance(node, Node) and node.node_package == "moveit_ros_move_group" for node in started)
-    assert not ready[0].matches(StartupVerified("/tmp/unused-profile.yaml", "", "/other"))
+    assert not ready[0].matches(StartupVerified(profile, "", "/other"))
     include = next(item for item in actions if isinstance(item, IncludeLaunchDescription))
     assert dict(include.launch_arguments).get("moveit_ready_token", "") == ""
 

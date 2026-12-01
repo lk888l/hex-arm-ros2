@@ -224,11 +224,14 @@ def candidate_profile(profile, rows, interface, binding, records):
         raise ValueError("six identity records required")
     candidate = binder.bind_profile(profile, interface, binding)
     candidate.update(validated=False, calibrated=False)
+    candidate["bus"]["shared_mit_qualified"] = False
     offsets = {row["name"]: row["zero_offset_rad"] for row in rows}
     identities = {record["node"]: record["identity"] for record in records}
     for joint in candidate["joints"]:
         identity = identities[joint["node_id"]]
         old_identity = joint["identity"]
+        if any(old_identity[key] != identity[key] for key in reader.IDENTITY_KEYS):
+            joint.pop("measured_raw_nm_per_nm_if_factory_missing", None)
         joint["identity"] = dict(identity)
         # Do not assign an old model name to a different product.
         if (old_identity["vendor_id"] == identity["vendor_id"]

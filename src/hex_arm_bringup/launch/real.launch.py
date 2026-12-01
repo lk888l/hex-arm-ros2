@@ -26,7 +26,7 @@ from hex_arm_bringup.startup_event import StartupVerified
 from hex_arm_bringup.integration import InstanceNames, verify_report_instance
 from hex_arm_bringup.launch_support import (
     arm_faulted, boolean, failure_actions, instance_arguments, instance_from_context,
-    stop_owned_processes, value,
+    reject_retired_startup, stop_owned_processes, value,
 )
 from hex_arm_bringup.model import write_controller_config, write_rviz_config
 import xacro
@@ -127,6 +127,7 @@ def _shutdown_actions(reason):
 
 
 def _real_nodes(context):
+    reject_retired_startup(context)
     instance = instance_from_context(context)
     scope = value(context, "shutdown_scope", "launch")
     if scope not in ("launch", "arm"):
@@ -153,21 +154,12 @@ def _real_nodes(context):
     if activate_hardware and startup_ready != "true":
         raise RuntimeError("real execution requires the protocol startup procedure; startup_ready cannot be disabled")
     motor_protocol = profile.get("bus", {}).get("protocol", "meow")
-    if motor_protocol not in ("meow", "cia402"):
-        raise RuntimeError("real bringup requires meow (default) or explicit legacy cia402 motor protocol")
-    startup_sequence = LaunchConfiguration("startup_sequence", default="").perform(context)
-    if startup_sequence and (motor_protocol != "cia402" or not Path(startup_sequence).is_file()):
-        raise RuntimeError("startup_sequence requires CiA402 and an existing arm-bound recipe")
-    startup_trial = LaunchConfiguration("startup_trial", default="false").perform(context).lower()
-    if startup_trial not in ("true", "false"):
-        raise RuntimeError("startup_trial must be true or false")
-    startup_trial = startup_trial == "true"
+    if motor_protocol != "meow":
+        raise RuntimeError("real bringup requires the Meow motor protocol")
     readiness_token = LaunchConfiguration("moveit_ready_token", default="").perform(context)
     startup_motion_limits = LaunchConfiguration("startup_motion_limits", default="").perform(context)
     if readiness_token and (not activate_hardware or not re.fullmatch(r"[0-9a-f]{32}", readiness_token)):
         raise RuntimeError("moveit_ready_token requires activation and this launch's 32-digit token")
-    if startup_trial and (not activate_hardware or not startup_sequence):
-        raise RuntimeError("startup_trial requires explicit activation and an arm-bound sequence")
     align_folded = LaunchConfiguration("align_folded", default="false").perform(context).lower()
     if align_folded not in ("true", "false"):
         raise RuntimeError("align_folded must be true or false")
@@ -176,9 +168,12 @@ def _real_nodes(context):
     if allow_enable_transient not in ("true", "false"):
         raise RuntimeError("allow_enable_transient must be true or false")
     allow_enable_transient = allow_enable_transient == "true"
-    if allow_enable_transient and (motor_protocol != "meow" or not activate_hardware):
+    gui = profile.get("gui_gr80")
+    if gui is not None and (align_folded or allow_enable_transient):
+        raise RuntimeError("GUI GR80 starts in measured hold; remove align_folded and allow_enable_transient")
+    if allow_enable_transient and not activate_hardware:
         raise RuntimeError("enable transient allowance requires explicit Meow activation")
-    if align_folded and (motor_protocol != "meow" or not activate_hardware):
+    if align_folded and not activate_hardware:
         raise RuntimeError("align_folded requires explicit Meow activation")
     controller_zenoh_args, client_zenoh_connect = _zenoh_routes(
         LaunchConfiguration("zenoh_connect").perform(context), value(context, "zenoh_listen")
@@ -238,6 +233,9 @@ def _real_nodes(context):
             "command_period_sec": str(1.0 / update_rate),
             "startup_timeout_sec": str(hardware_startup_timeout_sec),
         }).toxml()
+        if gui is not None:
+            from hex_arm_bringup.gr80 import mount
+            description_xml = mount(description_xml, instance.joint_prefix, gui)
     description = {"robot_description": description_xml}
     # Each instance owns its receipts, including when several arms share a launch.
     run_directory = Path(launch_config.log_dir) / (instance.namespace.strip("/").replace("/", "_") or "arm")
@@ -300,9 +298,6 @@ def _real_nodes(context):
                 "--profile", str(profile_path), "--allow-motion", "--activate-controllers",
                 *instance.cli_args(),
                 "--hardware-startup-timeout-sec", str(hardware_startup_timeout_sec + 5.0),
-                *(["--hold-current"] if motor_protocol == "cia402" else []),
-                *(["--cia402-sequence", startup_sequence] if startup_sequence else []),
-                *(["--moveit", "--return-to-start", "--deactivate-after"] if startup_trial else []),
                 *(["--allow-enable-transient"] if allow_enable_transient else []),
                 *(["--align-folded"] if align_folded else []),
                 *(["--moveit-ready-token", readiness_token] if readiness_token else []),
@@ -396,10 +391,6 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("shutdown_report_file", default_value=""),
         DeclareLaunchArgument("hardware_profile", default_value=""),
         DeclareLaunchArgument("zenoh_connect", default_value=""),
-        DeclareLaunchArgument("startup_sequence", default_value="",
-                              description="Optional qualified CiA402 recipe; requires strict MoveIt services"),
-        DeclareLaunchArgument("startup_trial", default_value="false", choices=["true", "false"],
-                              description="Validate CiA402 startup and MoveIt, return to entry, then disable"),
         DeclareLaunchArgument("moveit_ready_token", default_value="",
                               description="Internal per-launch handoff to the gated MoveIt runtime"),
         DeclareLaunchArgument("startup_motion_limits", default_value="",
@@ -428,8 +419,8 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument(
             "startup_ready", default_value="true", choices=["true", "false"],
             description=(
-                "Mandatory for real activation: Meow runs the verified J2 -> J4 -> J3 "
-                "sequence; CiA402 verifies and holds the measured pose."
+                "Required for activation. GUI GR80 holds the measured pose. "
+                "Other Meow installations run the verified J2 -> J4 -> J3 sequence."
             ),
         ),
         DeclareLaunchArgument("use_rviz", default_value="true", choices=["true", "false"]),

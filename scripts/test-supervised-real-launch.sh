@@ -65,6 +65,13 @@ expect_status 2 env \
   HEX_ARM_CAN_SERIAL=C9E29601798421B29AC2D419C12D9502 \
   HEX_ARM_REAL_LAUNCH_TOKEN=0123456789abcdef0123456789abcdef \
   bash "${supervisor}" bringup /tmp/profile.yaml hardware_profile:=duplicate.yaml
+
+for option in align_folded:=true allow_enable_transient:=true; do
+  expect_status 2 env HEX_ARM_CAN_IFACE=can_mock HEX_ARM_CAN_CHANNEL=0 \
+    HEX_ARM_CAN_SERIAL=00000000000000000000000000000000 \
+    HEX_ARM_REAL_LAUNCH_TOKEN=0123456789abcdef0123456789abcdef \
+    bash "${supervisor}" moveit gui-gr80 "${option}"
+done
 # Exercise and compile the embedded Python validator against the intentionally
 # incomplete example. Its serial mismatch stops before ROS is sourced or run.
 expect_status 1 env \

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tomllib
+import yaml
 
 
 REVIEWED_ABI = {"moveit": "2.12.4", "rclcpp": "28.1.21"}
@@ -99,6 +100,7 @@ def build_manifest(source, prefix, build_image, source_revision, build_flags, re
         raise ValueError("release source revision must be the full committed revision")
     source = Path(source)
     dependencies = tomllib.loads((source / "src/hex_arm_controller/Cargo.lock").read_text())["package"]
+    sdk_pin = yaml.safe_load((source / "hex_arm.repos").read_text())["repositories"]["src/hex-arm"]["version"]
     dpkg = command("dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n")
     source_files = {}
     for directory in ("src", "config", "scripts", "docker"):
@@ -106,13 +108,13 @@ def build_manifest(source, prefix, build_image, source_revision, build_flags, re
             if (path.is_file() and not any(part in {"target", "__pycache__", ".pytest_cache"} for part in path.parts)
                     and not path.name.endswith((".pyc", ".local.yaml"))):
                 source_files[str(path.relative_to(source))] = file_record(path)["sha256"]
-    inputs = {"base_image": build_image, "source_revision": source_revision,
+    inputs = {"base_image": build_image, "source_revision": source_revision, "sdk_pin": sdk_pin,
               "source_files_sha256": content_hash(source_files), "build_flags": build_flags,
               "dpkg_versions": dict(line.split("\t", 1) for line in dpkg.splitlines()),
               "rustc": command("rustc", "--version"), "cargo": command("cargo", "--version"),
               "python_zenoh": importlib.metadata.version("eclipse-zenoh"),
               "rust_dependencies": {item["name"]: item["version"] for item in dependencies
-                                    if item["name"] in {"zenoh", "prost", "tokio"}},
+                                    if item["name"] in {"hex-arm", "hex-arm-dynamics", "hex-motor", "can-transport", "zenoh", "prost", "tokio"}},
               "configuration_sha256": installed_inputs(prefix)}
     return {"schema_version": 1, "kind": "build", "release": release,
             "reviewed_abi": REVIEWED_ABI, "inputs": inputs, "inputs_sha256": content_hash(inputs)}
@@ -154,7 +156,7 @@ def run_manifest(prefix, profile, image_identity=None, allow_development=False, 
     for argument in arguments:
         name, separator, value = argument.partition(":=")
         if separator and value and name in {
-                "planning_limits_file", "startup_sequence", "robot_description_file",
+                "planning_limits_file", "robot_description_file",
                 "robot_semantic_file", "controllers_file"}:
             external_inputs[name] = file_record(value)
     inputs = {"provenance": provenance,
@@ -185,7 +187,7 @@ def main():
     run.add_argument("--image-identity")
     run.add_argument("--allow-development", action="store_true")
     run.add_argument("--source-root", type=Path)
-    run.add_argument("--scope", choices=["moveit", "bringup", "startup"], default="moveit")
+    run.add_argument("--scope", choices=["moveit", "bringup"], default="moveit")
     run.add_argument("--launch-argument", action="append", help="repeat with =VALUE to preserve arguments starting with --")
     run.add_argument("--output", type=Path, required=True)
     args = vars(parser.parse_args())

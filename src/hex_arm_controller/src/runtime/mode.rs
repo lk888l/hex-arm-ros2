@@ -96,10 +96,7 @@ impl ArmRuntime {
                     .joints
                     .iter()
                     .zip(&self.profile.joints)
-                    .all(
-                        |(state, joint)| motor_velocity_to_ros(state.velocity_rev_s, joint).abs()
-                            <= 0.02
-                    ),
+                    .all(|(state, joint)| state.velocity_rad_s(joint).abs() <= 0.02),
                 "support and stop the arm before hand guiding (entry speed must be <= 0.02 rad/s)"
             );
         }
@@ -276,6 +273,7 @@ impl ArmRuntime {
                     data.command_generation = data.command_generation.wrapping_add(1);
                     Some(CommandEnvelope {
                         generation: data.command_generation,
+                        sample_time_ns: None,
                         source_sequence: 0,
                         rebase_from_feedback: Some(targets.clone()),
                         targets,

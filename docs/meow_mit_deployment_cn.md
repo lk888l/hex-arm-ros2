@@ -1,11 +1,10 @@
-# Meow MIT：当前实机部署说明
+# Meow MIT 非压缩协议部署记录
 
-当前状态、已采用参数和后续优化统一维护在 [实机部署进度](commissioning_cn.md)。
-本页说明现有控制协议与配置入口，不保留历次构建日志和试验流水。
+本文记录切换到 `hex-arm` 之前使用的部署方式，相关实测记录见[实机部署进度](commissioning_cn.md)。当前驱动采用共享压缩 MIT 帧，构建、配置和验收入口见[工程说明](../README_cn.md)。
 
 ## 电机控制
 
-当前 Rust 驱动以 500 Hz 向六轴发送 MIT 混合控制目标。
+当时的 Rust 驱动以 500 Hz 向六轴发送 MIT 混合控制目标。
 每轴通过一个原子的 20 字节 CAN-FD RPDO 传递位置、速度、前馈力矩、Kp、Kd 和 PD 限幅。
 电机根据位置/速度误差与前馈产生力矩，Rust 根据实测姿态计算重力补偿并执行主机侧限制。
 
@@ -31,7 +30,7 @@ ROS 使用 rad、rad/s、Nm、Nm/rad、Nm·s/rad；电机位置/速度使用 Rev
 该文件保留本机身份、零偏、重力系数、增益、力矩权限、位置窗口及 CAN 适配器信息。
 `firefly_y6.example.yaml` 和 `firefly_y6.meow_mit.example.yaml` 均为新版 Meow 模板，不能直接替代本机标定。
 构建、驱动配置、启动、手扶拖动、停机及状态/方向检查均默认使用 Meow；省略协议/传输字段时
-按 `meow` / `socket_can` 处理。旧版 CiA402 必须显式选择并启用 `HEX_ARM_ENABLE_CIA402=ON`。
+按 `meow` / `socket_can` 处理。
 
 [软件零点校准](zero_calibration_cn.md)仅计算和复查 J2～J5，保留 J1/J6 的方向与零偏。
 离线 GUI 参数导入的 `--park-positions-rev` 同样只接受四个值，顺序为 M2 M3 M4 M5。

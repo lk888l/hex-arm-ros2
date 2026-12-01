@@ -7,7 +7,8 @@ set -Eeuo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: supervised-real-launch.sh {bringup|moveit|startup} /absolute/container/profile.yaml [launch_arg:=value ...]
+usage: supervised-real-launch.sh {bringup|moveit} {gui-gr80|/absolute/container/profile.yaml} [launch_arg:=value ...]
+       supervised-real-launch.sh moveit gui-gr80 --inspect
        supervised-real-launch.sh --forward-signal <32-lowercase-hex-token> {INT|TERM}
 EOF
 }
@@ -184,12 +185,8 @@ case "${target}" in
     launch_package="hex_arm_moveit_config"
     launch_file="moveit_real.launch.py"
     ;;
-  startup)
-    launch_package="hex_arm_bringup"
-    launch_file="startup.launch.py"
-    ;;
   *)
-    echo "error: real-launch target must be one of: bringup, moveit, startup" >&2
+    echo "error: real-launch target must be one of: bringup or moveit" >&2
     usage
     exit 2
     ;;
@@ -216,7 +213,18 @@ if [[ ! "${launch_token}" =~ ${token_pattern} || "${launch_token}" != "${launch_
   echo "error: supervised real launch requires the host-generated 32-character HEX_ARM_REAL_LAUNCH_TOKEN" >&2
   exit 2
 fi
-if [[ "${profile_path}" != /* || "${profile_path}" == *$'\n'* ]]; then
+gui_args=()
+inspect_only=0
+if [[ "${profile_path}" == "gui-gr80" ]]; then
+  if [[ "${target}" != "moveit" ]]; then
+    echo "error: gui-gr80 requires the MoveIt launch with the mounted gripper model" >&2
+    exit 2
+  fi
+  if [[ "$#" == 1 && "$1" == "--inspect" ]]; then
+    inspect_only=1
+    shift
+  fi
+elif [[ "${profile_path}" != /* || "${profile_path}" == *$'\n'* ]]; then
   echo "error: hardware profile must be an absolute path inside the container" >&2
   exit 2
 fi
@@ -230,6 +238,14 @@ for argument in "$@"; do
   if [[ "${argument}" == hardware_profile:=* ]]; then
     echo "error: pass the hardware profile once as the second real-launch argument" >&2
     exit 2
+  fi
+  if [[ "${profile_path}" == "gui-gr80" ]]; then
+    case "${argument,,}" in
+      enable_execution:=true) gui_args=(--execute) ;;
+      align_folded:=true|allow_enable_transient:=true)
+        echo "error: gui-gr80 holds the measured pose; remove align_folded and allow_enable_transient" >&2
+        exit 2 ;;
+    esac
   fi
 done
 
@@ -303,14 +319,54 @@ if ! flock -n 9; then
   exit 1
 fi
 
-# Validate the exact bus binding before sourcing or starting ROS. Also refuse
-# an already-running controller that names a readable profile for this same
-# interface. Nothing here opens or changes the CAN interface.
-python3 - "${profile_path}" "${can_interface}" "${can_channel}" "${can_serial}" <<'PY'
+run_dir=""
+# Refuse another controller before the GUI capture sends any SDO uploads.
+python3 - "${can_interface}" <<'PY'
 import os
 from pathlib import Path
 import sys
 
+import yaml
+
+
+def process_profile(arguments):
+    for index, argument in enumerate(arguments):
+        if argument == "--profile" and index + 1 < len(arguments):
+            return Path(arguments[index + 1])
+        if argument.startswith("--profile="):
+            return Path(argument.split("=", 1)[1])
+    return None
+
+
+for proc_dir in Path("/proc").glob("[0-9]*"):
+    try:
+        arguments = os.fsdecode((proc_dir / "cmdline").read_bytes()).split("\0")
+        if os.path.basename(arguments[0]) != "hex_arm_controller":
+            continue
+        other = process_profile(arguments)
+        if other and yaml.safe_load(other.read_text())["bus"]["interface"] == sys.argv[1]:
+            raise SystemExit(f"error: {sys.argv[1]} already has a hex_arm_controller owner: pid {proc_dir.name} ({other})")
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        continue
+PY
+
+if [[ "${profile_path}" == "gui-gr80" ]]; then
+  gui_capture="$(dirname "${BASH_SOURCE[0]}")/gui-gr80-profile.py"
+  if (( inspect_only )); then
+    python3 "${gui_capture}"
+    exit
+  fi
+  run_dir="$(mktemp -d "/tmp/hex-arm-real-launch.${can_interface}.XXXXXX")"
+  profile_path="${run_dir}/gui-gr80.yaml"
+  if ! python3 "${gui_capture}" --output "${profile_path}" "${gui_args[@]}"; then
+    rmdir -- "${run_dir}" 2>/dev/null || true
+    exit 1
+  fi
+fi
+
+python3 - "${profile_path}" "${can_interface}" "${can_channel}" "${can_serial}" <<'PY'
+from pathlib import Path
+import sys
 import yaml
 
 
@@ -359,39 +415,6 @@ if profile_serial != expected_serial:
     fail("profile expected adapter serial does not match HEX_ARM_CAN_SERIAL")
 
 
-def process_profile(arguments: list[str]) -> Path | None:
-    for index, argument in enumerate(arguments):
-        if argument == "--profile" and index + 1 < len(arguments):
-            return Path(arguments[index + 1])
-        if argument.startswith("--profile="):
-            return Path(argument.split("=", 1)[1])
-    return None
-
-
-conflicts: list[tuple[int, Path]] = []
-for proc_dir in Path("/proc").glob("[0-9]*"):
-    try:
-        raw_arguments = (proc_dir / "cmdline").read_bytes().split(b"\0")
-        arguments = [item.decode("utf-8", "surrogateescape") for item in raw_arguments if item]
-    except (FileNotFoundError, PermissionError, ProcessLookupError):
-        continue
-    if not arguments or os.path.basename(arguments[0]) != "hex_arm_controller":
-        continue
-    other_profile_path = process_profile(arguments)
-    if other_profile_path is None:
-        continue
-    try:
-        other_profile = yaml.safe_load(other_profile_path.read_text(encoding="utf-8"))
-        other_interface = other_profile.get("bus", {}).get("interface")
-    except Exception:
-        continue
-    if other_interface == expected_interface:
-        conflicts.append((int(proc_dir.name), other_profile_path))
-
-if conflicts:
-    rendered = ", ".join(f"pid {pid} ({path})" for pid, path in conflicts)
-    fail(f"{expected_interface} already has a hex_arm_controller owner: {rendered}")
-
 print(
     f"profile bus binding: {expected_interface}, channel {expected_channel}, "
     f"adapter serial {expected_serial}: OK"
@@ -422,7 +445,9 @@ if early_signal="$(read_external_signal_request)"; then
   exit 0
 fi
 
-run_dir="$(mktemp -d "/tmp/hex-arm-real-launch.${can_interface}.XXXXXX")"
+if [[ -z "${run_dir}" ]]; then
+  run_dir="$(mktemp -d "/tmp/hex-arm-real-launch.${can_interface}.XXXXXX")"
+fi
 output_fifo="${run_dir}/output.fifo"
 log_path="${run_dir}/launch.log"
 export HEX_ARM_SHUTDOWN_REPORT="${run_dir}/driver-shutdown.json"
@@ -531,59 +556,29 @@ import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
 controller_start = re.search(
-    r"\[(?:hex_arm_controller|hex_arm_commission)-[0-9]+\].*process started with pid \[([0-9]+)\]", text)
+    r"\[hex_arm_controller-[0-9]+\].*process started with pid \[([0-9]+)\]", text)
 controller_started = controller_start is not None
-controller_ready = "Firefly Y6 controller ready and DISABLED" in text
-shutdown_started = (
-    "controller stopping; disabling drives and disarming heartbeat consumers" in text
-)
 controller_clean = bool(
     re.search(
-        r"\[(?:hex_arm_controller|hex_arm_commission)-[0-9]+\].*process has finished cleanly", text
+        r"\[hex_arm_controller-[0-9]+\].*process has finished cleanly", text
     )
 )
-shutdown_failed = "controller shutdown failed:" in text
 unexpected_process_deaths = []
 for line in text.splitlines():
     match = re.search(r"process has died .*exit code (-?[0-9]+)", line)
     if match and int(match.group(1)) not in (-2, -15, 130):
         unexpected_process_deaths.append(line.strip())
 
-if sys.argv[3] != "startup":
-    try:
-        report = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"error: structured driver shutdown acknowledgement unavailable: {error}")
-    if (not controller_started or report.get("schema_version") != 1
-            or report.get("pid") != int(controller_start.group(1))
-            or report.get("state") != "disabled_confirmed" or report.get("error") is not None
-            or not controller_clean):
-        raise SystemExit(f"error: driver disable was not confirmed for this process: {report}")
-    print("supervisor: VERIFIED structured disabled_confirmed acknowledgement for this process")
-elif controller_ready:
-    if not shutdown_started:
-        raise SystemExit(
-            "error: controller reached ready state but orderly shutdown was not observed"
-        )
-    if shutdown_failed or not controller_clean:
-        raise SystemExit(
-            "error: controller disable/heartbeat-disarm completion was not confirmed; "
-            "inspect the retained launch log"
-        )
-    print(
-        "supervisor: VERIFIED clean controller exit after the orderly "
-        "disable/heartbeat-disarm path"
-    )
-elif controller_started:
-    raise SystemExit(
-        "error: controller started but never reached the ready-and-DISABLED marker; "
-        "full shutdown confirmation is unavailable"
-    )
-else:
-    raise SystemExit(
-        "error: controller never started; no real-controller shutdown claim can be made"
-    )
-
+try:
+    report = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+except (OSError, ValueError) as error:
+    raise SystemExit(f"error: structured driver shutdown acknowledgement unavailable: {error}")
+if (not controller_started or report.get("schema_version") != 1
+        or report.get("pid") != int(controller_start.group(1))
+        or report.get("state") != "disabled_confirmed" or report.get("error") is not None
+        or not controller_clean):
+    raise SystemExit(f"error: driver disable was not confirmed for this process: {report}")
+print("supervisor: VERIFIED structured disabled_confirmed acknowledgement for this process")
 # Verify physical disable independently before reporting a ROS failure. A
 # startup helper failure also triggers teardown; it is not a shutdown crash.
 # Keep the run unsuccessful even when the controller's disable receipt passes.

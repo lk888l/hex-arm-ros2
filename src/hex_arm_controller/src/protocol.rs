@@ -360,6 +360,7 @@ fn spawn_arm_description(queryable: QueryEndpoint, runtime: Arc<ArmRuntime>) -> 
                     .map(|joint| joint.identity.model.clone())
                     .collect(),
                 supported_timeouts: supported_timeout_behaviors(),
+                supports_timed_references: true,
                 total_power_max_w: None,
                 thermal_derate_temp: None,
             };

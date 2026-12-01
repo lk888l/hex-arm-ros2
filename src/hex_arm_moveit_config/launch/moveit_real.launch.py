@@ -28,7 +28,7 @@ from moveit_configs_utils import MoveItConfigsBuilder
 from hex_arm_bringup.startup_event import StartupVerified
 from hex_arm_bringup.launch_support import (
     arm_faulted, boolean, failure_actions, instance_arguments, instance_from_context,
-    stop_owned_processes, value,
+    reject_retired_startup, stop_owned_processes, value,
 )
 from hex_arm_bringup.model import prefix_moveit_config, write_rviz_config
 import xacro
@@ -217,8 +217,8 @@ def _build_moveit_config(enable_execution: bool, hardware_profile=None, position
         # are materialized.
         moveit_config.trajectory_execution = {}
     if hardware_profile is not None:
-        with open(hardware_profile, encoding="utf-8") as profile_file:
-            _restrict_planning_limits(moveit_config, yaml.safe_load(profile_file), position_limits, dynamics_limits)
+        profile = hardware_profile if isinstance(hardware_profile, dict) else yaml.safe_load(Path(hardware_profile).read_text())
+        _restrict_planning_limits(moveit_config, profile, position_limits, dynamics_limits)
     return moveit_config
 
 
@@ -258,8 +258,6 @@ def _move_group_runtime_parameters(enable_execution: bool) -> dict[str, bool]:
 
 def _bringup_arguments(
     hardware_profile: str, zenoh_connect: str, enable_execution: bool, startup_ready: bool = True,
-    startup_sequence: str = "",
-    startup_trial: bool = False,
     align_folded: bool = False,
     allow_enable_transient: bool = False,
     readiness_token: str = "",
@@ -271,8 +269,6 @@ def _bringup_arguments(
         raise RuntimeError("enable transient allowance requires explicit execution")
     if align_folded and not enable_execution:
         raise RuntimeError("folded alignment requires explicit execution")
-    if startup_trial and (not enable_execution or not startup_sequence):
-        raise RuntimeError("startup trial requires explicit execution and an arm-bound sequence")
     return {
         "hardware_profile": hardware_profile,
         "zenoh_connect": zenoh_connect,
@@ -280,8 +276,6 @@ def _bringup_arguments(
         # execute only when the hardware and trajectory controller are active.
         "activate_hardware": "true" if enable_execution else "false",
         "startup_ready": "true" if enable_execution and startup_ready else "false",
-        **({"startup_sequence": startup_sequence} if startup_sequence else {}),
-        **({"startup_trial": "true"} if startup_trial else {}),
         **({"allow_enable_transient": "true"} if allow_enable_transient else {}),
         **({"align_folded": "true"} if align_folded else {}),
         **({"moveit_ready_token": readiness_token} if readiness_token else {}),
@@ -292,6 +286,7 @@ def _bringup_arguments(
 
 
 def _launch_setup(context: LaunchContext):
+    reject_retired_startup(context)
     instance = instance_from_context(context)
     scope = value(context, "shutdown_scope", "launch")
     custom_runtime = boolean(context, "use_custom_runtime", True)
@@ -301,15 +296,13 @@ def _launch_setup(context: LaunchContext):
     publish_world_tf = _boolean_argument(context, "publish_world_tf")
     startup_ready = _boolean_argument(context, "startup_ready")
     hardware_profile = LaunchConfiguration("hardware_profile").perform(context)
+    if not Path(hardware_profile).is_file():
+        raise RuntimeError("MoveIt requires an installation profile; the supervised gui-gr80 entry captures it at startup")
+    profile = yaml.safe_load(Path(hardware_profile).read_text())
     zenoh_connect = LaunchConfiguration("zenoh_connect").perform(context)
     position_limits = LaunchConfiguration("position_limits", default="hardware").perform(context)
     dynamics_limits = LaunchConfiguration("dynamics_limits", default="commissioning").perform(context)
     planning_limits_file = LaunchConfiguration("planning_limits_file", default="").perform(context)
-    startup_sequence = LaunchConfiguration("startup_sequence", default="").perform(context)
-    startup_trial = LaunchConfiguration("startup_trial", default="false").perform(context).lower()
-    if startup_trial not in ("true", "false"):
-        raise RuntimeError("startup_trial must be true or false")
-    startup_trial = startup_trial == "true"
     align_folded = LaunchConfiguration("align_folded", default="false").perform(context).lower()
     if align_folded not in ("true", "false"):
         raise RuntimeError("align_folded must be true or false")
@@ -321,7 +314,7 @@ def _launch_setup(context: LaunchContext):
 
     bringup_share = Path(get_package_share_directory("hex_arm_bringup"))
     moveit_share = Path(get_package_share_directory("hex_arm_moveit_config"))
-    moveit_config = _build_moveit_config(enable_execution, hardware_profile, position_limits,
+    moveit_config = _build_moveit_config(enable_execution, profile, position_limits,
                                        dynamics_limits, planning_limits_file)
     if instance.joint_prefix:
         description_share = Path(get_package_share_directory("hex_arm_description"))
@@ -346,6 +339,16 @@ def _launch_setup(context: LaunchContext):
         _restrict_to_external_model(moveit_config, instance.joint_prefix)
     elif external_semantic:
         raise ValueError("robot_semantic_file requires robot_description_file")
+    elif (gui := profile.get("gui_gr80")) is not None:
+        from hex_arm_bringup.gr80 import mount
+        urdf = moveit_config.robot_description
+        urdf["robot_description"] = mount(urdf["robot_description"], instance.joint_prefix, gui)
+        semantic = ET.fromstring(moveit_config.robot_description_semantic["robot_description_semantic"])
+        chain = semantic.find(f"group[@name='{instance.planning_group}']/chain")
+        chain.set("tip_link", instance.joint_prefix + "gr80_tcp")
+        ET.SubElement(semantic, "disable_collisions", link1=instance.joint_prefix + "link_6",
+                      link2=instance.joint_prefix + "gr80_base", reason="Adjacent")
+        moveit_config.robot_description_semantic["robot_description_semantic"] = ET.tostring(semantic, encoding="unicode")
     if enable_execution and (instance.namespace or instance.ros_name(instance.controller_name) != instance.controller_ros_name()):
         manager = moveit_config.trajectory_execution["moveit_simple_controller_manager"]
         manager[instance.controller_ros_name()] = manager.pop(instance.controller_name)
@@ -355,8 +358,6 @@ def _launch_setup(context: LaunchContext):
         readiness_token = value(context, "external_readiness_token")
         if not custom_runtime or len(readiness_token) != 32 or any(c not in "0123456789abcdef" for c in readiness_token):
             raise ValueError("external executing MoveIt requires its configured 32-digit readiness token and startup gate")
-    if not custom_runtime and enable_execution and (startup_sequence or startup_trial):
-        raise ValueError("CiA402 startup planning/trials require the gated custom runtime before startup")
     startup_motion_limits = ""
     if enable_execution:
         planning = moveit_config.joint_limits["robot_description_planning"]["joint_limits"]
@@ -367,8 +368,8 @@ def _launch_setup(context: LaunchContext):
         })
 
     bringup_arguments = _bringup_arguments(
-        hardware_profile, zenoh_connect, enable_execution, startup_ready, startup_sequence,
-        startup_trial, align_folded, allow_enable_transient, readiness_token, startup_motion_limits)
+        hardware_profile, zenoh_connect, enable_execution, startup_ready,
+        align_folded, allow_enable_transient, readiness_token, startup_motion_limits)
     bringup_arguments.update(instance.as_dict())
     for name, default in (("shutdown_scope", "launch"), ("zenoh_listen", ""),
                           ("start_driver", "true"), ("start_controller_manager", "true"),
@@ -502,10 +503,6 @@ def generate_launch_description() -> LaunchDescription:
                                   description="Explicit Meow enable/ramp allowance: 0.15 rad/s for 0.25 s, then 0.05; settle before trajectories"),
             DeclareLaunchArgument("align_folded", default_value="false", choices=["true", "false"],
                                   description="Explicit bounded Meow base/wrist alignment"),
-            DeclareLaunchArgument("startup_sequence", default_value="",
-                                  description="Optional arm-bound CiA402 unfolded startup recipe"),
-            DeclareLaunchArgument("startup_trial", default_value="false", choices=["true", "false"],
-                                  description="Validate startup and MoveIt, return to entry, then disable"),
             DeclareLaunchArgument(
                 "hardware_profile",
                 default_value="",
@@ -558,8 +555,7 @@ def generate_launch_description() -> LaunchDescription:
                 default_value="true",
                 choices=["true", "false"],
                 description=(
-                    "Required for execution: Meow runs the verified J2 -> J4 -> J3 fold exit; "
-                    "CiA402 verifies and holds the measured pose."
+                    "Verify the measured hold for GUI GR80 or the Meow fold exit sequence before execution."
                 ),
             ),
             DeclareLaunchArgument(

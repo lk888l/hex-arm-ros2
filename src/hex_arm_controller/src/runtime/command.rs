@@ -66,6 +66,7 @@ impl ArmRuntime {
         );
         Ok(PreparedTrajectory {
             session_id: command.session_id,
+            sample_time_ns: command.sample_time_ns,
             source_sequence: command.header.as_ref().map_or(0, |header| header.seq),
             targets,
             duration_ns: command.t_from_start_ns[0] as u64,
@@ -79,6 +80,7 @@ impl ArmRuntime {
     pub(super) fn commit_trajectory(&self, prepared: PreparedTrajectory) -> Result<()> {
         let PreparedTrajectory {
             session_id,
+            sample_time_ns,
             source_sequence,
             mut targets,
             duration_ns,
@@ -117,6 +119,26 @@ impl ArmRuntime {
             }
         }
         self.validate_targets(&targets)?;
+        if default_hold && sample_time_ns.is_some() && self.profile.gui_gr80.is_some() {
+            if let Some(previous) = data.command.as_ref().filter(|c| c.sample_time_ns.is_some()) {
+                for (i, target) in targets.iter_mut().enumerate() {
+                    let joint = &self.profile.joints[i];
+                    let last = previous.targets[i];
+                    // On cancel JTC echoes the encoder position. A rest-to-rest
+                    // cubic between two encodings of the same drive setpoint
+                    // would introduce a velocity command into a stationary hold.
+                    if target.velocity_rad_s == 0.0
+                        && last.velocity_rad_s == 0.0
+                        && target.position_rad != last.position_rad
+                        && target.position_rad == data.feedback.joints[i].position_rad(joint)
+                        && shared_position_code(target.position_rad, joint)
+                            == shared_position_code(last.position_rad, joint)
+                    {
+                        target.position_rad = last.position_rad;
+                    }
+                }
+            }
+        }
         if automatic_gravity_feedforward {
             if let Some(ramp) = &data.gravity_startup_ramp {
                 ramp.validate_hold_command(&targets)?;
@@ -137,6 +159,7 @@ impl ArmRuntime {
         crate::trace::record("rust_accept", source_sequence, data.command_generation);
         data.command = Some(CommandEnvelope {
             generation: data.command_generation,
+            sample_time_ns,
             source_sequence,
             targets,
             duration_ns,
@@ -146,6 +169,20 @@ impl ArmRuntime {
         });
         Ok(())
     }
+}
+
+fn shared_position_code(q: f32, joint: &crate::profile::JointProfile) -> [u8; 2] {
+    use hex_meow_motor::cia402::{CompressedMitMapping, CompressedMitTarget};
+    static MAPPING: std::sync::LazyLock<CompressedMitMapping> =
+        std::sync::LazyLock::new(|| hex_arm::hardware::BusConfig::firefly_y6(None).mapping);
+    let position = f64::from(joint.direction) * (f64::from(q) - f64::from(joint.zero_offset_rad))
+        / std::f64::consts::TAU;
+    let bytes = CompressedMitTarget {
+        position: position as f32,
+        ..CompressedMitTarget::ZERO
+    }
+    .to_le_bytes(&MAPPING);
+    [bytes[6], bytes[7]]
 }
 
 impl CommandEnvelope {

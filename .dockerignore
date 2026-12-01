@@ -2,6 +2,8 @@ build
 install
 log
 .git
+**/.git
+src/hex-arm
 **/target
 **/__pycache__
 **/*.pyc

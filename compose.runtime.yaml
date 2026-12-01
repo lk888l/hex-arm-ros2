@@ -4,6 +4,8 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.runtime
+      additional_contexts:
+        hex_arm_sdk: ${HEX_ARM_SDK_PATH:-./src/hex-arm}
       args:
         BUILD_IMAGE: ${HEX_ARM_BUILD_IMAGE:-hex-arm-jazzy:local}
         RELEASE_BUILD: ${HEX_ARM_RELEASE_BUILD:-0}

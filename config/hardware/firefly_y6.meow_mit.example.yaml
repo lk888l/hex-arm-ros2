@@ -1,6 +1,6 @@
 # Meow latest-firmware commissioning template; rejected until validated/calibrated.
 # Reference: hex-gui/src/sixMotorMitTest.ts:13-25,38-70 (inspected 2026-09-05).
-# MIT is uncompressed 0x4102 at 500 Hz, selected by 0x4103:01=0.
+# Shared compressed MIT uses one six-lane CAN FD frame at 500 Hz.
 # Physical folded park q=[0,-1.57,1.57,0,0,0] rad corresponds to encoder Rev:
 # [0.000269,0.249714,0.251193,-0.00159,-0.004028,0.000018].
 # zero_offset_rad = park_q - direction * 2*pi * park_encoder_rev.
@@ -10,7 +10,10 @@
 #   --confirm-folded-pose --output <new.local.yaml>
 # Software calibration updates J2-J5 only; J1/J6 retain the source coordinates.
 # Replace every identity/adapter placeholder from read-only discovery.
-# torque_scale=1: the Meow backend reads physical torque calibration from 0x4001.
+# For Meow, torque_scale stays 1. The SDK reads the per-device factory torque
+# calibration from 0x4001. If a motor has no valid factory record, measure its
+# raw/physical torque ratio and set measured_raw_nm_per_nm_if_factory_missing
+# on that joint. A missing record without a measured factor blocks bringup.
 # GUI Kp=80 Nm/rad, Kd=15 Nm*s/rad, PD limit=500 permille, total=650 permille.
 # GUI velocity/acceleration 0.2 Rev/s and 0.2 Rev/s^2 are reference capabilities;
 # begin supervised commissioning with the existing 0.1 rad/s MoveIt limits.
@@ -55,6 +58,10 @@ bus:
       serial: REPLACE_WITH_USB_SERIAL
       channel: 0
   protocol: meow
+  shared_mit_qualified: false
+  # Review each programmed drive ceiling against the independent PD cap, calibrated
+  # feed-forward demand and quantization before qualifying this installation.
+  # shared_mit_drive_limit_permille: [300, 300, 300, 300, 300, 300]
 controller:
   loop_hz: 500
   state_publish_hz: 100

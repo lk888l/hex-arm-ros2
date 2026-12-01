@@ -1,18 +1,17 @@
 //! Motor boundary. No ROS, trajectory scheduling or startup orchestration lives here.
-use crate::conversion::MotorTarget;
+use crate::conversion::{
+    motor_position_to_ros, motor_torque_to_ros, motor_velocity_to_ros, MotorTarget, RosTarget,
+};
+use crate::profile::JointProfile;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::time::Instant;
 
-#[cfg(feature = "legacy")]
-pub(crate) mod legacy;
-mod meow;
 mod mock;
+mod sdk;
 
-#[cfg(feature = "legacy")]
-pub use legacy::{CompressedTargetReadback, RealBackend};
-pub use meow::MeowBackend;
 pub use mock::MockBackend;
+pub use sdk::MeowBackend;
 
 pub const DOF: usize = 6;
 
@@ -29,6 +28,8 @@ pub struct MotorIdentitySnapshot {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JointFeedback {
+    /// Physical measurements calibrated by the SDK. Mock backends supply raw shaft telemetry.
+    pub calibrated: Option<hex_arm::hardware::JointFeedback>,
     pub position_rev: f32,
     pub velocity_rev_s: f32,
     pub torque_nm: f32,
@@ -42,6 +43,27 @@ pub struct JointFeedback {
     pub online: bool,
     pub fresh: bool,
     pub fault_code: Option<u16>,
+}
+
+impl JointFeedback {
+    pub fn position_rad(&self, joint: &JointProfile) -> f32 {
+        self.calibrated.map_or_else(
+            || motor_position_to_ros(self.position_rev, joint),
+            |s| s.position_rad.unwrap_or(f64::NAN) as f32,
+        )
+    }
+    pub fn velocity_rad_s(&self, joint: &JointProfile) -> f32 {
+        self.calibrated.map_or_else(
+            || motor_velocity_to_ros(self.velocity_rev_s, joint),
+            |s| s.velocity_rad_s.unwrap_or(f64::NAN) as f32,
+        )
+    }
+    pub fn effort_nm(&self, joint: &JointProfile) -> f32 {
+        self.calibrated.map_or_else(
+            || motor_torque_to_ros(self.torque_nm, joint),
+            |s| s.effort_nm.unwrap_or(f64::NAN) as f32,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +116,20 @@ pub trait MotorBackend: Send + Sync {
     }
     async fn enable_compressed_mit(&self, initial_targets: [MotorTarget; DOF]) -> Result<()>;
     async fn set_targets(&self, targets: [MotorTarget; DOF]) -> Result<()>;
+    /// True when the complete automatic-gravity envelope can be checked once
+    /// against the measured device calibration and delegated to the SDK.
+    fn handles_automatic_gravity(&self) -> bool {
+        false
+    }
+
+    async fn set_joint_reference(
+        &self,
+        _joints: &[RosTarget],
+        motors: [MotorTarget; DOF],
+        _gravity: Option<[f32; 3]>,
+    ) -> Result<()> {
+        self.set_targets(motors).await
+    }
     async fn disable_all(&self) -> Result<()>;
     /// Orderly process exit. Real hardware must keep producing the host
     /// heartbeat until every drive is disabled and its 0x1016 consumer is

@@ -250,10 +250,10 @@ def test_real_execution_runs_protocol_startup_after_activation(tmp_path: Path) -
     module._real_nodes(context)
     source = LAUNCH_FILE.read_text()
     assert '"--allow-motion", "--activate-controllers"' in source
-    assert '"--hold-current"' in source
+    assert '"--hold-current"' not in source
 
 
-@pytest.mark.parametrize("protocol", ["meow", "cia402", None])
+@pytest.mark.parametrize("protocol", ["meow", None])
 def test_effective_moveit_dynamics_reach_the_startup_process_as_one_json_argument(tmp_path: Path, protocol):
     import json
     module = _load_launch_module()
@@ -288,8 +288,7 @@ def test_effective_moveit_dynamics_reach_the_startup_process_as_one_json_argumen
     startup = next(command for command in commands if any(
         token.endswith('commission-startup-ros.py') for token in command))
     assert startup[startup.index('--motion-limits') + 1] == rates
-    assert ('--hold-current' in startup) == (protocol == 'cia402')
-    assert '--cia402-sequence' not in startup
+    assert '--hold-current' not in startup
     assert '--align-folded' not in startup
 
 
@@ -337,50 +336,20 @@ def test_controller_manager_chain_requires_explicit_opt_in(tmp_path: Path) -> No
     assert controller_manager_executables == {"ros2_control_node"}
 
 
-def test_startup_entry_requires_explicit_commissioning_acknowledgement(tmp_path: Path) -> None:
-    path = PACKAGE_ROOT / "launch" / "startup.launch.py"
-    spec = importlib.util.spec_from_file_location("hex_arm_startup_launch", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    arguments = {
-        action.name: action
-        for action in module.generate_launch_description().entities
-        if isinstance(action, DeclareLaunchArgument)
-    }
-    context = LaunchContext()
-    default = perform_substitutions(context, arguments["allow_startup_motion"].default_value)
-    assert default == "false"
-    context.launch_configurations.update({
-        "allow_startup_motion": default,
-        "hardware_profile": str(_profile(tmp_path)),
-        "zenoh_connect": "",
-        "use_rviz": "false",
-    })
-    with pytest.raises(RuntimeError, match="allow_startup_motion:=true"):
-        module._setup(context)
-    context.launch_configurations["allow_startup_motion"] = "true"
-    process = next(action for action in module._setup(context) if isinstance(action, ExecuteProcess))
-    command = [perform_substitutions(context, token) for token in process.cmd]
-    assert '--startup-sequence' in command and '--allow-startup-motion' in command
-
-
-@pytest.mark.parametrize("argument,value,error", [
-    ("startup_sequence", "/tmp/legacy-sequence.yaml", "requires CiA402"),
-    ("startup_trial", "true", "arm-bound sequence"),
-])
-def test_real_launch_rejects_unqualified_startup_recipe(tmp_path, argument, value, error):
-    context = _context(_profile(tmp_path), "true")
-    context.launch_configurations[argument] = value
-    with pytest.raises(RuntimeError, match=error):
-        _load_launch_module()._real_nodes(context)
-
-
 def test_startup_failure_stops_owner_but_success_keeps_holding():
     module = _load_launch_module()
     context = LaunchContext()
     handler = module._shutdown_after_failure("ordered startup_ready")
     assert handler(SimpleNamespace(returncode=0), context) == []
     assert any(isinstance(a, EmitEvent) for a in handler(SimpleNamespace(returncode=1), context))
+
+
+@pytest.mark.parametrize("key,setting", [("startup_sequence", "/tmp/old.yaml"), ("startup_trial", "true")])
+def test_retired_startup_modes_stop_before_activating(tmp_path, key, setting):
+    context = _context(_profile(tmp_path), "true")
+    context.launch_configurations[key] = setting
+    with pytest.raises(RuntimeError, match="retired startup"):
+        _load_launch_module()._real_nodes(context)
 
 
 def test_startup_event_requires_a_successful_profile_bound_report(tmp_path):

@@ -14,6 +14,7 @@ services:
       XDG_RUNTIME_DIR: /tmp/hex-arm-runtime
     volumes:
       - .:/workspaces/hex_arm_ros2
+      - ${HEX_ARM_SDK_PATH:-./src/hex-arm}:/workspaces/hex_arm_ros2/src/hex-arm:ro
     security_opt:
       - no-new-privileges:true
     command:

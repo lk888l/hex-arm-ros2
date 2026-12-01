@@ -144,27 +144,19 @@ pub async fn discover_read_only(
     bus: Arc<dyn CanBus>,
     options: &DiscoveryOptions,
 ) -> Result<DiscoveryReport> {
+    discover_excluding_host(bus, options, None).await
+}
+
+/// Omit the controller's own heartbeat on a rescan after the SDK has started its producer.
+pub(crate) async fn discover_excluding_host(
+    bus: Arc<dyn CanBus>,
+    options: &DiscoveryOptions,
+    host: Option<u8>,
+) -> Result<DiscoveryReport> {
     options.validate()?;
     let read_only_bus: Arc<dyn CanBus> = Arc::new(ReadOnlySdoBus::new(bus));
-    let mut heartbeat_rx = read_only_bus
-        .subscribe(CanFilter::standard(0x700, 0x780))
-        .await
-        .context("subscribe to CANopen heartbeats")?;
-    let deadline = tokio::time::Instant::now() + options.observe_timeout;
-    let mut states = BTreeMap::new();
-
-    loop {
-        match tokio::time::timeout_at(deadline, heartbeat_rx.recv()).await {
-            Ok(Ok(frame)) => {
-                if let Some((node_id, state)) = nmt::parse_heartbeat(&frame) {
-                    states.insert(node_id, state);
-                }
-            }
-            Ok(Err(CanIoError::Lagged { .. })) => continue,
-            Ok(Err(error)) => return Err(error).context("receive CANopen heartbeat"),
-            Err(_) => break,
-        }
-    }
+    let states =
+        observe_heartbeats(read_only_bus.as_ref(), options.observe_timeout, host, false).await?;
 
     let mut nodes = Vec::with_capacity(states.len());
     for (node_id, nmt_state) in states {
@@ -197,6 +189,62 @@ pub async fn discover_read_only(
         nodes,
         missing_expected,
     })
+}
+
+/// Passive production check before creating the SDK bus and before rebinding an installation.
+pub(crate) async fn observe_membership(
+    bus: &dyn CanBus,
+    joints: &[u8],
+    auxiliary: &[u8],
+    required_payload: Option<u8>,
+    host: Option<u8>,
+    duration: Duration,
+) -> Result<()> {
+    let seen = observe_heartbeats(bus, duration, host, true).await?;
+    for id in seen.keys() {
+        anyhow::ensure!(
+            joints.contains(id) || auxiliary.contains(id),
+            "unexpected node {id} in the CAN deployment"
+        );
+    }
+    for id in joints.iter().copied().chain(required_payload) {
+        anyhow::ensure!(
+            seen.contains_key(&id),
+            "expected CAN node {id} was absent during discovery"
+        );
+    }
+    Ok(())
+}
+
+async fn observe_heartbeats(
+    bus: &dyn CanBus,
+    duration: Duration,
+    host: Option<u8>,
+    strict: bool,
+) -> Result<BTreeMap<u8, nmt::NmtState>> {
+    let mut heartbeat_rx = bus
+        .subscribe(CanFilter::standard(0x700, 0x780))
+        .await
+        .context("subscribe to CANopen heartbeats")?;
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut states = BTreeMap::new();
+
+    loop {
+        match tokio::time::timeout_at(deadline, heartbeat_rx.recv()).await {
+            Ok(Ok(frame)) => {
+                if let Some((node_id, state)) = nmt::parse_heartbeat(&frame) {
+                    if Some(node_id) != host {
+                        states.insert(node_id, state);
+                    }
+                }
+            }
+            Ok(Err(CanIoError::Lagged { .. })) if !strict => continue,
+            Ok(Err(error)) => return Err(error).context("receive CANopen heartbeat"),
+            Err(_) => break,
+        }
+    }
+
+    Ok(states)
 }
 
 fn classify_node(node_id: u8, expected: &BTreeSet<u8>, auxiliary: &BTreeSet<u8>) -> NodeRole {

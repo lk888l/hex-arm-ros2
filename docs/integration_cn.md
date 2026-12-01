@@ -12,7 +12,7 @@ J2 → J4 → J3 展开，到达 `[0,-1.350,1.430,-0.300,0,0]` rad 后完成 3 �
 |---|---|
 | `hex_arm_protocol` | 唯一的 `robot_api.proto`、可由已安装包定位的协议资源 |
 | `hex_arm_msgs` | ROS 消息、管理服务、`StopArm` action |
-| `hex_arm_controller` | 独立 Rust 驱动、设备标定和保护逻辑 |
+| `hex_arm_controller` | 基于 `hex-arm` 的 Rust 驱动进程，负责通信、安装配置和运行保护 |
 | `hex_arm_hardware` | `ros2_control` 插件及非实时通信 |
 | `hex_arm_description` | 由固定上游模型生成的可组合 Xacro |
 | `hex_arm_bringup` | 实例配置、启动验收、停止操作及兼容命令入口 |
@@ -32,11 +32,52 @@ colcon build --packages-up-to hex_arm_bringup
 source install/setup.bash
 ```
 
-依赖包括 Cargo/Rust、Protobuf，以及固定版本 Zenoh C/C++ 1.9.0。
-SDK 可通过 `python3 scripts/install-zenoh-cpp.py --prefix /opt/hex-arm-zenoh` 安装，
+依赖包括 Cargo/Rust、Protobuf，以及固定版本 Zenoh C/C++ 1.9.0。构建控制器源码时，将 `hex_arm.repos` 锁定的驱动检出到控制器同级的 `hex-arm` 目录。部署端只需要安装树。
+Zenoh C/C++ 可通过 `python3 scripts/install-zenoh-cpp.py --prefix /opt/hex-arm-zenoh` 安装，
 其他位置通过 CMake `HEX_ARM_ZENOH_PREFIX` 指定。固定版本与 SHA256 校验继续生效。
 独立 Cargo 源码构建可设置 `HEX_ARM_PROTO_FILE` 指向已安装的
 `share/hex_arm_protocol/proto/robot_api.proto`。
+
+## 使用 hex-arm 执行轨迹
+
+ROS 工程通过 `src/hex-arm` 引用工作区清单锁定的独立 Rust 库。ROS 轨迹控制器采样关节位置和速度；
+硬件插件把采样时刻随目标发给驱动进程。驱动按同一时间间隔重采样，调用
+`Servo::track_reference` 下发每个伺服周期的目标。适配器以两个 ROS 采样周期的固定延迟吸收传输抖动，
+按采样时钟恢复各段时长。缺少样本、样本过期或段内速度与加速度超过硬件限值都会中止执行，
+故障原因可在驱动状态中查看。MoveIt 负责场景、碰撞和规划，驱动库负责标定、反馈和电机控制。
+直接编写 Rust 应用的用户也可以调用 `move_joints`、`move_to` 或 `move_linear`，让库从实测姿态规划运动。
+本工程的 ROS 轨迹接口控制六个主臂关节。GP80 与 GR80 夹爪可通过驱动库的 Rust 接口单独控制。
+
+在已构建并加载环境的 Jazzy 工作区中，使用模拟电机跑通标准 ROS action 到共享 CAN 指令的完整链路：
+
+```bash
+./scripts/test.sh action-can
+```
+
+真机使用本机已验收的 Meow profile。先按安装工位核对六轴身份、零偏、方向和启动姿态，
+再核对共享压缩量程及各轴力矩预算。`bus.shared_mit_drive_limit_permille` 按配置中的六轴顺序指定写入并读回的
+设备总限矩，单位为电机峰值力矩的千分比。共享帧不带旧逐轴帧的独立 PD 限矩字段；
+驱动检查设备限矩、前馈（含量化误差）和 profile 中的 PD 预算是否相容，不能兑现时拒绝使能或指令。
+`bus.shared_mit_qualified` 记录本次安装对共享协议的验收结果。旧版非压缩 MIT 的记录只适用于其原部署。
+导入 GUI 参数、重新标定零位或通过 MoveIt 配置工具更改关节限值及前馈时，工具会清除此标志，派生配置需重新验收。
+
+驱动按已核验的电机序列号读取出厂力矩标定。如果电机成功应答但没有有效标定记录，可在对应的
+`joints` 项填写 `measured_raw_nm_per_nm_if_factory_missing`。填写该电机实测的原始力矩与物理输出力矩的正比值。
+有效出厂标定优先，通信错误会中止初始化。驱动用选定系数检查共享帧增益、前馈和驱动器限矩。
+
+以下两种入口共用同一硬件插件，均在宿主机运行。`arm_profile` 指向容器中的本机部署文件。
+只使用 ROS 2 时，可在启动验收后向 `/firefly_arm_controller/follow_joint_trajectory` 发送目标：
+
+```bash
+arm_profile=/workspaces/hex_arm_ros2/config/hardware/firefly_y6.meow.can2.moveit_deployment.local.yaml
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch bringup "$arm_profile" activate_hardware:=true
+```
+
+使用 MoveIt 2 时，通过对应的启动入口完成同一次验收，再从 RViz 规划和执行：
+
+```bash
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch moveit "$arm_profile" enable_execution:=true
+```
 
 ## 实例身份
 
@@ -138,8 +179,7 @@ namespace 不会自动修改驱动通信身份。
 
 本次支持整机组合的入口为 `real`、`mock`、`moveit_real` 和 `moveit_mock`。
 `gravity_comp.launch.py` 是独立手动拖动工具，`gz.launch.py` 是单实例独立仿真，
-两者仍使用固定控制器和通信配置；`startup.launch.py` 是直接总线的一次性标定工具，
-退出会结束其 launch。这三个入口应单独运行，不要直接 Include 到整机启动进程。
+这两个入口使用固定控制器和通信配置，应与整机启动进程分开运行。
 `view.launch.py` 保持模型预览隔离，可同时打开多个窗口。
 
 ## MoveIt 兼容方式
@@ -153,7 +193,6 @@ colcon build --cmake-args -DHEX_ARM_BUILD_MOVEIT_RUNTIME=OFF
 
 随后启动时传入 `use_custom_runtime:=false`。该模式使用标准 `move_group`：
 真机执行时，等本次开机展开及静止验收通过后才创建它，确保启动期间没有执行 action。
-需要在开机阶段使用 MoveIt 规划服务的 CiA402 recipe/trial 暂不适用此模式。
 关闭版本适配并不代表已验证所有 ROS/MoveIt 版本；目标环境仍须跑回归。
 
 若整机自己启动 MoveIt，设置 `start_move_group:=false`。执行模式还需要提供

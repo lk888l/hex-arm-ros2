@@ -4,8 +4,8 @@
 
 ROS 2 Jazzy drivers, MoveIt 2 planning, and Gazebo simulation for the six-axis Firefly Y6.
 All entry points and the generic hardware template default to the latest **Meow firmware / SocketCAN**.
-Current hardware uses can2, without a gripper or extra payload. Software zero calibration updates
-**J2–J5 only**, retaining J1/J6 directions and offsets. Legacy CiA402 requires an explicit protocol and build opt-in.
+The current Firefly Y6 uses can2 and carries a GR80. Software zero calibration updates
+**J2–J5 only**, retaining J1/J6 directions and offsets.
 
 | Task | Entry point | Run commands in |
 |---|---|---|
@@ -36,6 +36,15 @@ Run `docker-dev.sh` on the **host**, and `build.sh` and `ros2` inside the **cont
 | Container | `/workspaces/hex_arm_ros2` | `root@hex-arm-dev`, container name `ros2-jazzy-arm` |
 
 Replace the host `cd` path if needed; the container mount remains `/workspaces/hex_arm_ros2`.
+On a fresh clone, install vcstool and run `vcs import . < hex_arm.repos` in the repository root. This checks out the independent Rust SDK beside the ROS controller. For local development, a symlink at `src/hex-arm` may point to an existing checkout. Set `HEX_ARM_SDK_PATH` to its absolute path when using Docker.
+
+If the SDK commit exists only in your local driver repository, use the following commands in a fresh ROS checkout.
+
+```bash
+git clone --no-hardlinks /home/kk/kk_data/rust_project/hex-arm src/hex-arm
+git -C src/hex-arm checkout --detach "$(python3 -c 'import yaml; print(yaml.safe_load(open("hex_arm.repos"))["repositories"]["src/hex-arm"]["version"])')"
+```
+
 On first use or after Dockerfile changes, run `./scripts/docker-dev.sh build` in the host repository.
 Start and enter the container:
 
@@ -101,7 +110,28 @@ See the [MoveIt simulation guide](docs/moveit_simulation.md) for operation, coll
 
 ## Real MoveIt
 
-These commands target the current replacement arm on can2. Use the local
+### Firefly Y6 with a GR80
+
+Release the bus in hachimeow-gui first. The supervised host entry reads the six drives and passive GR80 at node 15 and captures their settings for this run.
+
+```bash
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh up
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch moveit gui-gr80 --inspect
+HEX_ARM_CAN_IFACE=can2 ./scripts/docker-dev.sh real-launch moveit gui-gr80
+```
+
+`--inspect` uses SDO uploads only. The last command starts planning with actuation disabled. GUI defaults use directions `[-1,-1,1,1,1,1]` and zero offsets. For a customized installation, export the connected GUI session's `installation`, `gains`, `limits` and `gravity_scale` as a JSON object in `HEX_ARM_GUI_SETTINGS` before releasing the GUI. After qualifying the shared MIT installation, supply its inspected `installation_sha256` in `HEX_ARM_GUI_QUALIFIED_SHA256` and append `enable_execution:=true`. The driver preloads the measured hold with gravity compensation and checks the device torque ceilings. MoveIt unlocks after a three-second hold within 0.005 rad and 0.02 rad/s. Planning includes the passive gripper's full jaw sweep and TCP. The payload uses the installed GR80 product URDF.
+
+### Bare arm with an existing hardware profile
+
+Hardware execution uses the external-reference interface in `hex-arm` and a shared compressed MIT CAN FD frame.
+The can2 commissioning results below were recorded with the previous per-axis protocol. Qualify the
+compressed ranges, drive torque ceilings and PD budget for the installation before recording
+`bus.shared_mit_qualified` in its local profile. The reference adapter accepts a standard
+`FollowJointTrajectory` action with or without MoveIt. Run `./scripts/test.sh action-can` in the
+sourced Jazzy workspace to exercise the hardware plugin and SDK against six in-memory drives.
+
+These commands target the previously commissioned bare arm on can2. Use the local
 `config/hardware/firefly_y6.meow.can2.moveit_deployment.local.yaml`
 with its motor identities, directions, encoder offsets, and motion envelope.
 `*.local.yaml` is excluded from Git. For a new checkout or another arm, create a profile for the
@@ -173,8 +203,7 @@ Startup movements are followed by a **3-second stationary ready hold**.
 MoveIt execution actions remain unavailable during startup; RViz opens after verification.
 Wait for `MoveIt startup verified: execution available`, then select `arm` and the current start
 state in RViz for **Plan** / **Plan & Execute**. Headless clients also wait for this message.
-`startup_ready:=false` cannot bypass protocol startup verification. Legacy CiA402 holds its
-measured pose by default; its optional arm-bound `startup_sequence` requires explicit configuration.
+`startup_ready:=false` cannot bypass protocol startup verification.
 
 The gray planned-path preview defaults to `0.05 s` per trajectory point with looping enabled.
 In the current RViz window, set **Displays → MotionPlanning → Planned Path → State Display Time = 0.05 s**
@@ -184,7 +213,7 @@ a planning preview; fixed playback timing does not synchronize its speed with th
 Use **Scene Robot**, updated from hardware feedback on `/hex_arm/internal/state`, to view
 the actual feedback pose.
 
-Current production settings:
+The previous can2 deployment recorded these settings.
 
 | Setting | Value or behavior |
 |---|---|
@@ -195,9 +224,10 @@ Current production settings:
 | Gravity compensation | All scales 1.0; J2 feedforward cap ±5 N·m |
 | Torque budget | Total and configured PD caps 1000‰; extra reserve 0, `pd_allocation: remaining` |
 
-Feedforward and PD **share one total 100% ceiling**; each frame allocates the remaining budget to PD.
-Independent N·m limits still apply. Old profiles without an explicit budget keep the 15% reserve
-and `fixed` allocation.
+The shared MIT frame carries position, velocity, gains and feedforward. Configure the six
+`bus.shared_mit_drive_limit_permille` ceilings for the new installation. Each axis must stay within
+its feedforward and independent PD budgets with that programmed ceiling. The controller supports
+both `fixed` and `remaining` allocation and includes wire quantization in its checks.
 Gravity feedforward continuously uses the measured six-axis pose, including J2 from 0 to 1.57 rad.
 
 Limits and units:
@@ -333,8 +363,7 @@ MoveIt
 
 MoveIt checks collisions; the trajectory controller checks tracking errors. Rust owns the bus,
 interpolation, coordinate conversion, gravity compensation, and low-level protection.
-See [architecture and migration (Chinese)](docs/architecture_refactor_cn.md) for module ownership,
-CiA402 support, and legacy tool builds.
+See [architecture and migration (Chinese)](docs/architecture_refactor_cn.md) for historical module ownership.
 
 The control path uses direct C++ Zenoh exclusively; the Python bridge has been removed. See
 [direct transport setup and recovery (Chinese)](docs/zenoh_direct_transport_cn.md).
@@ -347,6 +376,7 @@ Choose checks appropriate to the change, in a built and sourced container:
 |---|---|
 | `./scripts/test.sh unit` | Hardware-free unit tests |
 | `./scripts/test.sh protocol` | C++ direct plugin, Zenoh, and Rust mock fault scenarios |
+| `./scripts/test.sh action-can` | FollowJointTrajectory through ros2_control and the Rust SDK, with reversal and cancellation checked on in-memory CAN |
 | `./scripts/test.sh mock` | Trajectory actions and controller lifecycle |
 | `./scripts/test.sh gz` | Headless Gazebo trajectories |
 | `python3 src/hex_arm_moveit_config/test/test_moveit_mock.py` | Headless MoveIt planning, collisions, and mock execution |
@@ -354,8 +384,9 @@ Choose checks appropriate to the change, in a built and sourced container:
 ### Reproducibility
 
 `hex_arm.repos` pins upstream revisions; the checked-in description preserves original meshes
-and provenance. Run `vcs import . < hex_arm.repos` only to update or audit upstream sources;
-daily builds use checked-in sources. Retain `install/` and its symlink targets under `build/`.
+and provenance. Run `vcs import . < hex_arm.repos` before building;
+the controller builds against the pinned SDK at `src/hex-arm`. Retain `install/` and its symlink targets under `build/`.
+Historical upstream descriptions, protocol and motor sources are pinned in [the audit manifest](docs/upstream-audit.repos). Import it in a separate directory for source comparisons.
 
 <a id="troubleshooting"></a>
 
@@ -370,7 +401,7 @@ daily builds use checked-in sources. Retain `install/` and its symlink targets u
 | Model/sliders without MotionPlanning | `view` only previews the model; use MoveIt mock or the real entry above |
 | RViz has not opened during hardware startup | Wait for startup and the 3-second hold; inspect `passed/error` in this run's `startup-ready.json` on failure |
 | `another supervised real launch already owns can2` | Complete normal shutdown in the original launch terminal |
-| `Meow torque ceiling lacks PD/gravity headroom` | Check for an old profile or driver; current deployment requires the `remaining` budget and rebuilt controller |
+| `independent PD cap cannot be guaranteed` | Check the axis's reviewed shared MIT drive ceiling, calibrated feedforward and PD budget together |
 | `context is invalid` or `process has died` at shutdown | Inspect the complete log, startup report, and `disabled_confirmed` in `driver-shutdown.json`, rather than only trailing ROS errors |
 | J2 slider and motor Rev have opposite signs | This arm's direction is −1: `q = −2π × motor_rev + zero_offset_rad`. Sliders show ROS angles |
 | J3 differs from old records by about 1.57 rad | Model v2 uses `q_v2 = q_v1 − 1.57`; profiles require schema v3 and `joint_coordinate_version: 2` |
@@ -386,8 +417,8 @@ for action gating and shutdown log details.
 
 | Document | Purpose |
 |---|---|
-| [Replacement-arm Meow deployment (Chinese)](docs/meow_replacement_deployment_cn.md) | Current hardware settings, dynamics, torque budget, and controlled stopping |
-| [Meow MIT and CAN binding (Chinese)](docs/meow_mit_deployment_cn.md) | Protocol units, interface migration, and profiles |
+| [Replacement-arm Meow deployment (Chinese)](docs/meow_replacement_deployment_cn.md) | Historical can2 settings and trials with per-axis MIT frames |
+| [Meow MIT and CAN binding (Chinese)](docs/meow_mit_deployment_cn.md) | Historical uncompressed MIT protocol, units, and profiles |
 | [Hand-guiding instructions](docs/hand_guiding.md) | Gravity compensation, damping, feedback protection, and stopping |
 | [Zero calibration (Chinese)](docs/zero_calibration_cn.md) | Replacement arms and recalibration |
 | [MoveIt simulation](docs/moveit_simulation.md) | Planning window, collision models, and limit profiles |
@@ -397,8 +428,6 @@ for action gating and shutdown log details.
 | [Runtime measurements and release validation (Chinese)](docs/runtime_optimization_cn.md) | State ownership, transport tracing, and MoveIt upgrade contract |
 | [Direct C++ Zenoh transport (Chinese)](docs/zenoh_direct_transport_cn.md) | Direct transport, bounded snapshots, command freshness, and full plugin benchmarks |
 | [Hardware state and next steps](docs/commissioning.md) | Historical tuning and development plan |
-| [Legacy CiA402 deployment (Chinese)](docs/cia402_deployment_cn.md) | Deployment and qualification before the firmware upgrade |
 | [Commissioning records](docs/commissioning_evidence/README.md) | Trial results and supporting evidence |
 
-Historical CiA402 results predate the Meow upgrade. Use the current arm's Meow profile and
-commissioning records for its deployment.
+Record the shared MIT deployment against the current SDK revision, firmware and calibrated profile.

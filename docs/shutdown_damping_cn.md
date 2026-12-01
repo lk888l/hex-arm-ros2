@@ -130,7 +130,7 @@ Rust 时间是驱动进程的单调时钟，不能直接减去 Python 的 `t` �
 ```bash
 source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --packages-up-to hex_arm_bringup \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DHEX_ARM_BUILD_COMMISSIONING=OFF
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ```
 

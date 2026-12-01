@@ -224,6 +224,7 @@ run_supervised_real_launch() {
     -e HEX_ARM_CAN_IFACE="${can_interface}" \
     -e HEX_ARM_CAN_SERIAL="${can_serial}" \
     -e HEX_ARM_CAN_CHANNEL="${can_channel}" \
+    -e HEX_ARM_GUI_SETTINGS -e HEX_ARM_GUI_QUALIFIED_SHA256 \
     -e HEX_ARM_REAL_LAUNCH_TOKEN="${launch_token}" \
     ros2-jazzy-arm \
     /workspaces/hex_arm_ros2/scripts/supervised-real-launch.sh "$@" &
@@ -289,15 +290,15 @@ case "${action}" in
   real-launch)
     if [[ -z "${can_interface}" ]]; then
       echo "error: real-launch requires an explicit HEX_ARM_CAN_IFACE" >&2
-      echo "usage: HEX_ARM_CAN_IFACE=can2 HEX_ARM_CAN_CHANNEL=2 $0 real-launch {bringup|moveit|startup} /absolute/container/profile.yaml [launch_arg:=value ...]" >&2
+      echo "usage: HEX_ARM_CAN_IFACE=can2 $0 real-launch {bringup|moveit} {gui-gr80|/absolute/container/profile.yaml} [launch_arg:=value ...]" >&2
       exit 2
     fi
-    if (( $# < 2 )) || [[ "$1" != "bringup" && "$1" != "moveit" && "$1" != "startup" ]]; then
-      echo "error: real-launch requires target bringup, moveit or startup plus an absolute container profile path" >&2
+    if (( $# < 2 )) || [[ "$1" != "bringup" && "$1" != "moveit" ]]; then
+      echo "error: real-launch requires target bringup or moveit plus gui-gr80 or an absolute container profile path" >&2
       exit 2
     fi
     ensure_container_running
-    if [[ "${headless}" == "1" ]]; then
+    if [[ "${headless}" == "1" && "${3:-}" != "--inspect" ]]; then
       run_supervised_real_launch "$@" use_rviz:=false
     else
       run_supervised_real_launch "$@"

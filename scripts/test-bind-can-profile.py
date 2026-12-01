@@ -35,7 +35,7 @@ class BindingTests(unittest.TestCase):
         source = {"schema_version":3, "joint_coordinate_version":2,
                   "validated":True, "calibrated":False,
                   "joints":[{"identity":{"serial_number":42}, "zero_offset_rad":0.3}],
-                  "bus":{"transport":"socket_can", "interface":"can0", "channel":0,
+                  "bus":{"shared_mit_qualified":True, "transport":"socket_can", "interface":"can0", "channel":0,
                          "expected_link":{"data_bitrate":4000000, "adapter":{}}}}
         before = copy.deepcopy(source)
         adapter = dict(driver="gs_usb", vendor_id=0x1209, product_id=0x2323,
@@ -45,6 +45,7 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(result["joints"], source["joints"])
         self.assertFalse(result["calibrated"])
         self.assertTrue(result["validated"])
+        self.assertTrue(result["bus"]["shared_mit_qualified"])
         self.assertEqual(result["bus"]["interface"], "can7")
         self.assertEqual(result["bus"]["channel"], 3)
         self.assertEqual(result["bus"]["expected_link"]["data_bitrate"], 4000000)

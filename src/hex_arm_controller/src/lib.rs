@@ -1,12 +1,8 @@
 pub mod backend;
-#[cfg(feature = "legacy")]
-#[path = "tools/commissioning.rs"]
-pub mod commissioning;
 pub mod conversion;
 pub mod discovery;
 pub mod interpolation;
 pub mod meow_backend;
-pub mod meow_startup;
 pub mod motor;
 pub mod payload_dynamics;
 pub mod profile;

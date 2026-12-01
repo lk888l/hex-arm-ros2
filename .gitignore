@@ -12,6 +12,10 @@ log/
 .colcon/
 .ros/
 
+# Independent SDK checkout imported via hex_arm.repos
+/src/hex-arm
+/upstream/
+
 # CMake-generated files and local build presets
 cmake-build-*/
 CMakeFiles/

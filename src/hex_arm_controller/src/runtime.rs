@@ -15,17 +15,18 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::payload_dynamics::ProfileDynamics;
 use anyhow::{Context, Result};
+#[cfg(test)]
 use hex_arm_dynamics::ArmDynamics;
 use parking_lot::RwLock;
 use tokio::sync::{watch, Mutex};
 use tokio::time::MissedTickBehavior;
 
 use crate::backend::{FeedbackSnapshot, MotorBackend, MotorIdentitySnapshot, DOF};
-use crate::conversion::{
-    motor_position_to_ros, motor_torque_to_ros, motor_velocity_to_ros, ros_target_to_motor,
-    RosTarget,
-};
+#[cfg(test)]
+use crate::conversion::motor_position_to_ros;
+use crate::conversion::{ros_target_to_motor, RosTarget};
 use crate::interpolation::Interpolator;
 use crate::profile::{validate_gravity_vector, HardwareProfile, MotorProtocol};
 use crate::protocol::pb;
@@ -71,6 +72,7 @@ struct CommandEnvelope {
     generation: u64,
     /// Trace correlation only; command timing/admission remains unchanged.
     source_sequence: u64,
+    sample_time_ns: Option<i64>,
     targets: Vec<RosTarget>,
     duration_ns: u64,
     received_at: Instant,
@@ -118,6 +120,7 @@ impl InterpolationSnapshot {
 /// Prepared off-lock; admission is rechecked atomically when committing.
 struct PreparedTrajectory {
     session_id: u32,
+    sample_time_ns: Option<i64>,
     source_sequence: u64,
     targets: Vec<RosTarget>,
     duration_ns: u64,
@@ -198,7 +201,7 @@ impl RuntimeData {
 pub struct ArmRuntime {
     pub profile: Arc<HardwareProfile>,
     backend: Arc<dyn MotorBackend>,
-    dynamics: ArmDynamics,
+    dynamics: ProfileDynamics,
     data: RwLock<RuntimeData>,
     mode_gate: Mutex<()>,
     closing_tx: watch::Sender<bool>,
@@ -209,14 +212,14 @@ impl ArmRuntime {
     pub fn new(
         profile: Arc<HardwareProfile>,
         backend: Arc<dyn MotorBackend>,
-        dynamics: ArmDynamics,
+        dynamics: impl Into<ProfileDynamics>,
     ) -> Self {
         let (closing_tx, _) = watch::channel(false);
         let gravity = profile.gravity_vector_base_m_s2;
         Self {
             profile,
             backend,
-            dynamics,
+            dynamics: dynamics.into(),
             data: RwLock::new(RuntimeData {
                 damped_stopping: false,
                 closing: false,

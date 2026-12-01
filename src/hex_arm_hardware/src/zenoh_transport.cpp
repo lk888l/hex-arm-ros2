@@ -196,6 +196,7 @@ struct ZenohTransport::Impl
     wire_to_ros = wire_joint_mapping(options.joint_names, options.device_joint_names, wire_names);
     require(std::find(arm.supported_timeouts().begin(), arm.supported_timeouts().end(),
       pb::TIMEOUT_BEHAVIOR_FAULT) != arm.supported_timeouts().end(), "FAULT watchdog required");
+    require(arm.supports_timed_references(), "driver lacks timed joint reference support");
     subscribers.push_back(session->declare_subscriber(
       zenoh::KeyExpr(options.prefix + "/arm/joint_state"), [this](const zenoh::Sample & sample) {
         pb::JointState value;
@@ -281,6 +282,7 @@ struct ZenohTransport::Impl
     pb::JointTrajectory message;
     message.mutable_header()->set_seq(target.sequence);
     message.mutable_header()->set_stamp_ns(target.created_ns);
+    message.set_sample_time_ns(target.sample_time_ns);
     message.set_session_id(session_id);
     message.set_on_timeout(pb::TIMEOUT_BEHAVIOR_FAULT);
     message.add_t_from_start_ns(static_cast<std::int64_t>(options.command_period * 1e9));

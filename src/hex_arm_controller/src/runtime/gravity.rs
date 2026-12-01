@@ -43,7 +43,7 @@ impl ArmRuntime {
             .zip(damping)
             .map(|((state, joint), kd)| RosTarget {
                 position_rad: bounded_feedback_position(
-                    motor_position_to_ros(state.position_rev, joint),
+                    state.position_rad(joint),
                     joint,
                     self.profile.controller.hand_guiding_position_margin_rad,
                 ),
@@ -64,7 +64,7 @@ impl ArmRuntime {
                 .iter()
                 .zip(&self.profile.joints)
                 .all(|(state, joint)| {
-                    motor_velocity_to_ros(state.velocity_rev_s, joint).abs()
+                    state.velocity_rad_s(joint).abs()
                         <= crate::startup_recipe::RECIPE.stopped_velocity_rad_s
                 });
         let mut targets: Vec<_> = feedback
@@ -72,7 +72,7 @@ impl ArmRuntime {
             .iter()
             .zip(&self.profile.joints)
             .map(|(state, joint)| {
-                let measured = motor_position_to_ros(state.position_rev, joint);
+                let measured = state.position_rad(joint);
                 let position_rad = if bounded_meow_entry {
                     bounded_feedback_position(measured, joint, None)
                 } else {

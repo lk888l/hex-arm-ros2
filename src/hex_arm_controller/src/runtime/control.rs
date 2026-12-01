@@ -9,6 +9,19 @@ impl ArmRuntime {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let initial = self.hold_targets(&self.backend.feedback());
         let mut interpolator = Interpolator::hold(initial, self.monotonic_ns());
+        let mut timed_stream = crate::interpolation::TimedStream::default();
+        let velocity_limits: Vec<_> = self
+            .profile
+            .joints
+            .iter()
+            .map(|j| j.limits.velocity_rad_s)
+            .collect();
+        let acceleration_limits: Vec<_> = self
+            .profile
+            .joints
+            .iter()
+            .map(|j| j.limits.acceleration_rad_s2)
+            .collect();
         let mut generation = 0;
         let mut closing = self.closing_receiver();
 
@@ -104,24 +117,51 @@ impl ArmRuntime {
                     };
                     let holding_for_gravity = startup_hold.is_some();
                     if !holding_for_gravity && command.generation != generation {
-                        let velocity_limits: Vec<_> = self
-                            .profile
-                            .joints
-                            .iter()
-                            .map(|joint| joint.limits.velocity_rad_s)
-                            .collect();
-                        let acceleration_limits: Vec<_> = self
-                            .profile
-                            .joints
-                            .iter()
-                            .map(|joint| joint.limits.acceleration_rad_s2)
-                            .collect();
-                        if let Err(error) = command.apply_to_interpolator(
-                            &mut interpolator,
-                            now_ns,
-                            &velocity_limits,
-                            &acceleration_limits,
-                        ) {
+                        let retarget = if let Some(stamp) = command.sample_time_ns {
+                            if let Some(initial) = &command.rebase_from_feedback {
+                                timed_stream = Default::default();
+                                interpolator = Interpolator::hold(initial.clone(), now_ns);
+                            }
+                            timed_stream.push(
+                                interpolator.sample(now_ns),
+                                &command.targets,
+                                crate::interpolation::SampleTiming {
+                                    stamp_ns: stamp,
+                                    sequence: command.source_sequence,
+                                    generation: command.generation,
+                                    period_ns: command.duration_ns,
+                                    automatic_gravity: command.automatic_gravity_feedforward,
+                                },
+                                now_ns,
+                                &velocity_limits,
+                                &acceleration_limits,
+                            )
+                        } else {
+                            let previous = std::mem::take(&mut timed_stream);
+                            // On a change of command mode start from the last scheduled
+                            // reference. A fresh activation instead supplies its own pose.
+                            if command.rebase_from_feedback.is_none() {
+                                match previous.active(now_ns) {
+                                    Ok(Some(segment)) => {
+                                        interpolator =
+                                            Interpolator::hold(segment.path.sample(now_ns), now_ns)
+                                    }
+                                    Ok(None) => (),
+                                    Err(error) => {
+                                        self.fault_and_disable(FAULT_COMMAND, error.to_string())
+                                            .await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            command.apply_to_interpolator(
+                                &mut interpolator,
+                                now_ns,
+                                &velocity_limits,
+                                &acceleration_limits,
+                            )
+                        };
+                        if let Err(error) = retarget {
                             self.fault_and_disable(FAULT_COMMAND, error.to_string())
                                 .await;
                             continue;
@@ -143,38 +183,69 @@ impl ArmRuntime {
                             generation,
                         );
                     }
-                    let mut targets = startup_hold.unwrap_or_else(|| interpolator.sample(now_ns));
+                    let scheduled = match timed_stream.active(now_ns) {
+                        Ok(active) => active,
+                        Err(error) => {
+                            self.fault_and_disable(FAULT_COMMAND, error.to_string())
+                                .await;
+                            continue;
+                        }
+                    };
+                    let active_segment = scheduled.map_or(&interpolator, |s| &s.path);
+                    let automatic_gravity = scheduled
+                        .map_or(command.automatic_gravity_feedforward, |s| {
+                            s.timing.automatic_gravity
+                        });
+                    let output_sequence =
+                        scheduled.map_or(command.source_sequence, |s| s.timing.sequence);
+                    let output_generation = scheduled.map_or(generation, |s| s.timing.generation);
+                    let (segment_start_ns, effective_duration_ns) = active_segment.timing();
+                    let mut targets = startup_hold.unwrap_or_else(|| active_segment.sample(now_ns));
+                    let sdk_gravity = (automatic_gravity
+                        && !holding_for_gravity
+                        && self.backend.handles_automatic_gravity())
+                    .then(|| self.data.read().gravity);
                     if !self.apply_command_gravity_feedforward_for_owner(
                         &mut targets,
                         &feedback,
-                        command.automatic_gravity_feedforward,
+                        automatic_gravity && sdk_gravity.is_none(),
                         now_ns,
                         owner,
                     ) {
                         continue;
                     }
+                    let observation =
+                        (!holding_for_gravity && now_ns >= segment_start_ns).then(|| {
+                            InterpolationSnapshot {
+                                owner,
+                                command_sequence: output_sequence,
+                                command_generation: output_generation,
+                                segment_start_ns,
+                                requested_duration_ns: scheduled
+                                    .map_or(command.duration_ns, |_| effective_duration_ns),
+                                effective_duration_ns,
+                                sample_stamp_ns: now_ns,
+                                command_position: array::from_fn(|i| {
+                                    active_segment.goal()[i].position_rad
+                                }),
+                                command_velocity: array::from_fn(|i| {
+                                    active_segment.goal()[i].velocity_rad_s
+                                }),
+                                interpolated_position: array::from_fn(|i| targets[i].position_rad),
+                                interpolated_velocity: array::from_fn(|i| {
+                                    targets[i].velocity_rad_s
+                                }),
+                            }
+                        });
                     if holding_for_gravity && self.data.read().gravity_startup_ramp.is_none() {
                         // No trajectory time elapses while gravity is starting.
                         // The next command begins at the actual activation hold.
                         interpolator = Interpolator::hold(targets.clone(), now_ns);
+                        timed_stream = Default::default();
                         generation = command.generation;
                     }
-                    let (segment_start_ns, effective_duration_ns) = interpolator.timing();
-                    let observation = (!holding_for_gravity).then(|| InterpolationSnapshot {
-                        owner,
-                        command_sequence: command.source_sequence,
-                        command_generation: generation,
-                        segment_start_ns,
-                        requested_duration_ns: command.duration_ns,
-                        effective_duration_ns,
-                        sample_stamp_ns: now_ns,
-                        command_position: array::from_fn(|i| command.targets[i].position_rad),
-                        command_velocity: array::from_fn(|i| command.targets[i].velocity_rad_s),
-                        interpolated_position: array::from_fn(|i| targets[i].position_rad),
-                        interpolated_velocity: array::from_fn(|i| targets[i].velocity_rad_s),
-                    });
                     match self.motor_targets(&targets) {
-                        Ok(targets) => {
+                        Ok(motors) => {
                             if self.is_closing() {
                                 break;
                             }
@@ -184,8 +255,8 @@ impl ArmRuntime {
                                 // snapshot; never send to an already disabled drive.
                                 let wait = crate::trace::Span::new(
                                     "gate_wait",
-                                    command.source_sequence,
-                                    command.generation,
+                                    output_sequence,
+                                    output_generation,
                                 );
                                 let _gate = self.mode_gate.lock().await;
                                 drop(wait);
@@ -202,9 +273,10 @@ impl ArmRuntime {
                                     }
                                 }
                                 crate::trace::with_context(
-                                    command.source_sequence,
-                                    command.generation,
-                                    self.backend.set_targets(targets),
+                                    output_sequence,
+                                    output_generation,
+                                    self.backend
+                                        .set_joint_reference(&targets, motors, sdk_gravity),
                                 )
                                 .await
                             };

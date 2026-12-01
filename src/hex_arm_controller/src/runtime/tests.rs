@@ -383,6 +383,7 @@ fn runtime_with_backend(backend: Arc<dyn MotorBackend>) -> ArmRuntime {
         urdf_path: "unused-by-this-test".into(),
         gravity_vector_base_m_s2: [0.0, 0.0, -9.81],
         tip_payload: None,
+        gui_gr80: None,
         bus: BusProfile {
             protocol: crate::profile::MotorProtocol::Cia402,
             transport: BusTransport::GsUsb,
@@ -391,6 +392,8 @@ fn runtime_with_backend(backend: Arc<dyn MotorBackend>) -> ArmRuntime {
             adapter_vid: 1,
             adapter_pid: 2,
             heartbeat_node_id: 16,
+            shared_mit_qualified: false,
+            shared_mit_drive_limit_permille: None,
             hardware_timestamp: false,
             direct_joint_mapping: false,
             auxiliary_node_ids: Vec::new(),
@@ -418,6 +421,7 @@ fn runtime_with_backend(backend: Arc<dyn MotorBackend>) -> ArmRuntime {
                 direction: 1,
                 zero_offset_rad: 0.0,
                 torque_scale: 1.0,
+                measured_raw_nm_per_nm_if_factory_missing: None,
                 gravity_compensation_scale: 1.0,
                 gravity_compensation_limit_nm: None,
                 motion_feedforward: None,
@@ -463,6 +467,7 @@ fn targets(positions: [f32; DOF]) -> Vec<RosTarget> {
 
 fn streaming_command(session_id: u32, tau_ff: Vec<f32>) -> pb::JointTrajectory {
     pb::JointTrajectory {
+        sample_time_ns: None,
         header: None,
         session_id,
         points: vec![pb::JointSetpoint {
@@ -1499,6 +1504,39 @@ async fn control_loop_disables_if_an_uncommissioned_mode_is_observed() {
 }
 
 #[tokio::test]
+async fn infeasible_timed_reference_faults_before_any_motion() {
+    let (runtime, backend) = runtime_and_backend_for_safety_test();
+    let runtime = Arc::new(runtime);
+    runtime.initialize().await.unwrap();
+    let (session, _, _) = runtime.acquire("timed-reference-test".into()).unwrap();
+    runtime
+        .set_mode(session, OperatingMode::Active)
+        .await
+        .unwrap();
+    let initial = backend.feedback().joints[0].position_rev;
+    let mut command = streaming_command(session, vec![]);
+    command.sample_time_ns = Some(1_000_000_000);
+    command.points[0].q[0] = 0.1;
+    runtime.submit_trajectory(command).unwrap();
+    let control = tokio::spawn(runtime.clone().run_control_loop());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while runtime.mode() != OperatingMode::Fault || runtime.data.read().disable_pending {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = runtime.driver_state_proto();
+    assert_eq!(state.fault_code, FAULT_COMMAND);
+    assert!(state
+        .fault_reason
+        .contains("joint 1 cannot follow timed segment"));
+    assert_eq!(backend.feedback().joints[0].position_rev, initial);
+    runtime.shutdown().await.unwrap();
+    control.await.unwrap();
+}
+
+#[tokio::test]
 async fn control_loop_latches_and_disables_on_measured_overspeed() {
     let (runtime, backend) = runtime_and_backend_for_safety_test();
     let runtime = Arc::new(runtime);
@@ -2201,6 +2239,7 @@ fn activation_rebases_from_disabled_feedback() {
     let activation = CommandEnvelope {
         generation: 2,
         source_sequence: 0,
+        sample_time_ns: None,
         targets: targets(moved_positions),
         duration_ns: 0,
         received_at: Instant::now(),
@@ -2226,6 +2265,7 @@ fn ordinary_zero_duration_command_remains_rate_limited() {
     let command = CommandEnvelope {
         generation: 1,
         source_sequence: 0,
+        sample_time_ns: None,
         targets: targets(goal_positions),
         duration_ns: 0,
         received_at: Instant::now(),
@@ -2259,6 +2299,7 @@ fn first_trajectory_preserves_unconsumed_activation_rebase() {
     let activation = CommandEnvelope {
         generation: 1,
         source_sequence: 0,
+        sample_time_ns: None,
         targets: targets(feedback_positions),
         duration_ns: 0,
         received_at: Instant::now(),
@@ -2268,6 +2309,7 @@ fn first_trajectory_preserves_unconsumed_activation_rebase() {
     let queued_trajectory = CommandEnvelope {
         generation: 2,
         source_sequence: 0,
+        sample_time_ns: None,
         targets: targets(goal_positions),
         duration_ns: 0,
         received_at: Instant::now(),
@@ -2652,6 +2694,7 @@ async fn control_output_from_the_previous_owner_is_discarded_after_gate_wait() {
         data.command = Some(CommandEnvelope {
             generation: data.command_generation,
             source_sequence: 0,
+            sample_time_ns: None,
             targets: hold.clone(),
             duration_ns: 0,
             received_at: Instant::now(),

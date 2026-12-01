@@ -19,11 +19,9 @@ def eligible(profile, startup_report):
         report = json.loads(Path(startup_report).read_text())
         measured_startup = (report.get("startup_mode") == "measured_hold"
                             and isinstance(report.get("measured_hold"), dict))
-        qualified_stop = (profile.get("controller", {}).get("shutdown_damping") is not None
-                          or (profile.get("bus", {}).get("protocol", "meow") == "meow"
-                              and (measured_startup or bool(report.get("steps"))))
-                          or (profile.get("bus", {}).get("protocol", "meow") == "cia402"
-                              and "sequence" in report and "measured_hold" in report))
+        qualified_stop = (profile.get("bus", {}).get("protocol", "meow") == "meow"
+                          and (profile.get("controller", {}).get("shutdown_damping") is not None
+                               or measured_startup or bool(report.get("steps"))))
         return (qualified_stop
                 and report.get("passed") is True and "ready_hold" in report
                 and not report.get("deactivated", False))
@@ -106,7 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_instance_arguments(parser)
     parser.add_argument("--profile", required=True, type=Path)
-    parser.add_argument("--scope", choices=["moveit", "bringup", "startup"], required=True)
+    parser.add_argument("--scope", choices=["moveit", "bringup"], required=True)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command
